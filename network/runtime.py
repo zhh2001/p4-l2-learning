@@ -108,6 +108,7 @@ class LearningSwitchRuntime:
         self._switch_exit_reported = False
         self.process_markers = {}
         self.links_enabled = False
+        self._shutdown_started = False
         self.cleanup_complete = False
         self.last_log_tail = ""
 
@@ -296,7 +297,7 @@ class LearningSwitchRuntime:
             self.stop()
 
     def start(self, enable_links=True):
-        if self._temporary is None:
+        if self._shutdown_started:
             raise RuntimeError("runtime is closed")
         if self.network is not None:
             raise RuntimeError("runtime is already started")
@@ -378,9 +379,22 @@ class LearningSwitchRuntime:
                 errors.append(f"host namespaces remain: {namespaces}")
         return errors
 
+    def _remove_runtime_dir(self):
+        if self._temporary is None:
+            return
+        self._temporary.cleanup()
+        # On retry, TemporaryDirectory can silently skip an inaccessible path.
+        try:
+            self.runtime_dir.lstat()
+        except FileNotFoundError:
+            self._temporary = None
+        else:
+            raise OSError(f"{self.runtime_dir} still exists")
+
     def stop(self):
         if self.cleanup_complete:
             return
+        self._shutdown_started = True
         failures = []
         cleanup_errors = []
         try:
@@ -411,12 +425,10 @@ class LearningSwitchRuntime:
                 failures.append(switch_failure)
 
         cleanup_errors.extend(self._check_cleanup())
-        if self._temporary is not None:
-            try:
-                self._temporary.cleanup()
-            except OSError as error:
-                cleanup_errors.append(f"remove runtime directory: {error}")
-            self._temporary = None
+        try:
+            self._remove_runtime_dir()
+        except OSError as error:
+            cleanup_errors.append(f"remove runtime directory: {error}")
 
         self.cleanup_complete = not cleanup_errors
         if cleanup_errors:

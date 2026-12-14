@@ -279,6 +279,42 @@ class RuntimeStartupTest(unittest.TestCase):
 
 
 class RuntimeLifecycleTest(unittest.TestCase):
+    def test_runtime_directory_cleanup_can_be_retried(self):
+        runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime._temporary.cleanup)
+        with mock.patch.object(
+            runtime._temporary, "cleanup", side_effect=PermissionError("busy")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "remove runtime directory: busy"):
+                runtime.stop()
+
+        self.assertFalse(runtime.cleanup_complete)
+        self.assertTrue(runtime.runtime_dir.is_dir())
+        with mock.patch.object(runtime, "_preflight", side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                runtime.start()
+
+        runtime.stop()
+        self.assertTrue(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
+
+    def test_cleanup_detects_a_directory_left_after_a_silent_retry(self):
+        runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime._temporary.cleanup)
+        with mock.patch.object(
+            runtime._temporary, "cleanup", side_effect=[PermissionError("busy"), None]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "remove runtime directory: busy"):
+                runtime.stop()
+            with self.assertRaisesRegex(RuntimeError, "still exists"):
+                runtime.stop()
+
+        self.assertFalse(runtime.cleanup_complete)
+        self.assertTrue(runtime.runtime_dir.is_dir())
+        runtime.stop()
+        self.assertTrue(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
+
     def test_runtime_is_single_use_after_cleanup(self):
         runtime = RUNTIME.LearningSwitchRuntime(ROOT)
         runtime_dir = runtime.runtime_dir
