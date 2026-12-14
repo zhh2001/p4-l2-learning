@@ -1,7 +1,8 @@
 P4C ?= p4c-bm2-ss
-PYTHON ?= python3
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 GO ?= go
 SUDO ?= sudo
+ROOT_PYTHON = $(SUDO) env PYTHONDONTWRITEBYTECODE=1 "$(shell command -v "$(PYTHON)")"
 
 BUILD_DIR := build
 P4_SOURCE := p4/learning_switch.p4
@@ -25,14 +26,14 @@ controller:
 	$(GO) build -o $(CONTROLLER) ./controller
 
 run: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) mininet/run.py
+	$(ROOT_PYTHON) -m network.run
 
 test: build
 	$(GO) test ./...
 	$(GO) vet ./...
-	$(PYTHON) -m compileall -q mininet tests
-	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tests/integration.py
+	"$(PYTHON)" -m compileall -q network tests
+	"$(PYTHON)" -m unittest discover -s tests -p 'test_*.py'
+	$(ROOT_PYTHON) tests/integration.py
 
 clean:
-	$(RM) -r $(BUILD_DIR) mininet/__pycache__ tests/__pycache__
+	$(RM) -r $(BUILD_DIR) network/__pycache__ tests/__pycache__

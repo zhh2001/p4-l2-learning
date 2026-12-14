@@ -1,13 +1,120 @@
-import sys
+import signal
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from network import run
+from network import runtime as RUNTIME
+
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "mininet"))
 
-import runtime as RUNTIME  # noqa: E402
+
+class RuntimeStartupTest(unittest.TestCase):
+    def setUp(self):
+        self.runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        self.network = mock.Mock()
+        self.network.hosts = {
+            f"h{i}": mock.Mock(interfaces={f"h{i}-eth0": f"10.0.0.{i}/24"})
+            for i in range(1, 5)
+        }
+        self.network.switch.return_value.bmv2.pid = 123
+        self.create = self.enterContext(
+            mock.patch.object(RUNTIME, "create_network", return_value=self.network)
+        )
+        for check, result in (
+            ("process_marker", None),
+            ("existing_interfaces", []),
+            ("existing_namespaces", []),
+            ("tcp_port_open", False),
+        ):
+            self.enterContext(mock.patch.object(RUNTIME, check, return_value=result))
+        self.enterContext(mock.patch.object(RUNTIME.os, "geteuid", return_value=0))
+        self.runtime.controller_binary = Path(__file__)
+        self.addCleanup(self.runtime.stop)
+
+    def test_existing_resources_prevent_startup(self):
+        for check, value, message in (
+            ("existing_interfaces", ["s1-eth1"], "s1-eth1"),
+            ("existing_namespaces", ["h4"], "h4"),
+            ("tcp_port_open", True, "50052"),
+        ):
+            with self.subTest(check=check), mock.patch.object(
+                RUNTIME, check, return_value=value
+            ):
+                runtime = RUNTIME.LearningSwitchRuntime(ROOT, controller_binary=__file__)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    runtime.start()
+                self.assertTrue(runtime.cleanup_complete)
+                self.assertFalse(runtime.runtime_dir.exists())
+        self.create.assert_not_called()
+        self.network.stop.assert_not_called()
+
+    def test_failed_verification_never_enables_hosts(self):
+        def start_controller():
+            for name, host in self.network.hosts.items():
+                host.exec.assert_any_call(["ip", "link", "set", f"{name}-eth0", "down"])
+
+        result = subprocess.CompletedProcess([], 1, stderr="unexpected learned MAC")
+        with (
+            mock.patch.object(
+                self.runtime, "_start_controller", side_effect=start_controller
+            ),
+            mock.patch.object(self.runtime, "_wait_controller_ready"),
+            mock.patch.object(self.runtime, "query", return_value=result) as query,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unexpected learned MAC"):
+                self.runtime.start()
+        query.assert_called_once_with("--verify-only")
+        for host in self.network.hosts.values():
+            for call in host.exec.call_args_list:
+                self.assertNotEqual(call.args[0][-1], "up")
+        self.network.stop.assert_called_once_with()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_shutdown_stops_controller_before_network(self):
+        events = mock.Mock()
+        self.runtime.network = self.network
+        self.runtime.controller = mock.Mock(returncode=0)
+        self.runtime.controller.poll.return_value = None
+        events.attach_mock(self.runtime.controller.wait, "wait")
+        events.attach_mock(self.network.stop, "stop")
+
+        self.runtime.stop()
+
+        self.assertEqual(
+            events.mock_calls, [mock.call.wait(timeout=10), mock.call.stop()]
+        )
+
+    def test_interrupted_controller_start_keeps_links_down(self):
+        def start_controller():
+            signal.raise_signal(signal.SIGTERM)
+
+        with (
+            mock.patch.object(run, "LearningSwitchRuntime", return_value=self.runtime),
+            mock.patch.object(run, "P4NetShell") as shell,
+            mock.patch.object(
+                self.runtime, "_start_controller", side_effect=start_controller
+            ),
+            mock.patch.object(self.runtime, "_wait_controller_ready"),
+            mock.patch.object(self.runtime, "ensure_controller_alive"),
+            mock.patch.object(self.runtime, "query", return_value=mock.Mock(returncode=0)),
+            mock.patch.object(self.runtime, "enable_links") as enable,
+        ):
+            run.main()
+        enable.assert_not_called()
+        shell.assert_not_called()
+        self.network.stop.assert_called_once_with()
+
+    def test_network_cleanup_can_be_retried(self):
+        self.runtime.network = self.network
+        self.network.stop.side_effect = [RuntimeError("busy namespace"), None]
+        with self.assertRaisesRegex(RuntimeError, "busy namespace"):
+            self.runtime.stop()
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
 
 
 class RuntimeLifecycleTest(unittest.TestCase):
@@ -25,7 +132,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
 
     def test_startup_interrupt_cleans_a_partially_built_network(self):
         network = mock.Mock()
-        network.build.side_effect = KeyboardInterrupt
+        network.start.side_effect = KeyboardInterrupt
         runtime = RUNTIME.LearningSwitchRuntime(ROOT)
         runtime_dir = runtime.runtime_dir
 

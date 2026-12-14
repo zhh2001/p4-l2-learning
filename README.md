@@ -1,6 +1,6 @@
 # P4 reactive L2 learning switch
 
-This project is a single-switch Ethernet learning bridge built with P4_16, BMv2 `simple_switch_grpc`, P4Runtime, Mininet, and a Go controller. MAC state is learned reactively from P4 digests. Normal packets remain in the data plane; learning does not use PacketIn, and forwarding does not use PacketOut.
+This project implements an Ethernet learning bridge in P4_16 on BMv2 `simple_switch_grpc`. [P4Net](https://github.com/zhh2001/p4net) creates the single-switch network. A Go controller learns MAC locations from digests and programs the switch through P4Runtime. Frames stay in the data plane throughout learning and forwarding.
 
 ## Topology
 
@@ -23,7 +23,7 @@ This project is a single-switch Ethernet learning bridge built with P4_16, BMv2 
 | h3 | 3 | `00:00:00:00:00:03` | `10.0.0.3/24` |
 | h4 | 4 | `00:00:00:00:00:04` | `10.0.0.4/24` |
 
-The hosts share one broadcast domain. Mininet does not install static ARP entries, so an interactive first ping naturally exercises flooding and learning.
+The four hosts share one broadcast domain and start with empty ARP caches. The first ping triggers ARP flooding and MAC learning.
 
 ## Data plane
 
@@ -66,20 +66,26 @@ second h1 -> h2:
 
 ## Prerequisites
 
-- Linux with root privileges for Mininet namespaces and raw packet sockets
-- GNU Make
-- `p4c-bm2-ss`
-- BMv2 `simple_switch_grpc`
-- Mininet
-- Python 3 with Scapy
+- Linux with network namespaces, veth pairs and root access through `sudo`
+- GNU Make, `p4c-bm2-ss` and BMv2 `simple_switch_grpc`
 - Go 1.25 as selected by `go.mod`
-- `ethtool` and `sysctl`
+- Python 3.12 or later with `venv` and `pip` (the packet tests use `os.setns`)
+- `ip`, `ping`, `ethtool` and `sysctl`
 
-Go modules pin P4Runtime v1.5.0 and `github.com/zhh2001/p4runtime-go-controller` v1.1.1. The runtime uses P4Runtime at `127.0.0.1:50052`, BMv2 Thrift port 9091, and device ID 2.
+Install P4Net, pyroute2 and Scapy in a project virtual environment as a regular user.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Make uses `.venv/bin/python` when present and falls back to `python3`. To use another environment, pass `PYTHON=/path/to/venv/bin/python` to Make. The same interpreter runs the unit tests and the privileged network commands.
+
+Go modules pin P4Runtime v1.5.0 and `github.com/zhh2001/p4runtime-go-controller` v1.1.1. The runtime needs the namespace names `h1` through `h4`, switch interfaces `s1-eth1` through `s1-eth4`, P4Runtime endpoint `127.0.0.1:50052` and Thrift port 9091. The switch uses device ID 2.
 
 ## Build and run
 
-Build the P4 pipeline and controller:
+Build the P4 pipeline and controller.
 
 ```sh
 make build
@@ -87,36 +93,38 @@ make build
 
 Generated P4Info, BMv2 JSON, and the controller binary are placed in the ignored `build/` directory.
 
-Start the complete environment and enter the Mininet CLI:
+Start the network and enter the P4Net shell.
 
 ```sh
 make run
 ```
 
-The command starts BMv2 and the controller, verifies static startup state, then enables the host links. For example:
+P4Net starts BMv2 with `--no-p4` in external controller mode. The runtime takes the host interfaces down before starting the Go controller. Once the controller reports readiness, a separate `--verify-only` query checks the pipeline, multicast group, digest configuration and empty learning tables. The runtime then enables the hosts and opens the shell.
 
 ```text
-mininet> net
-mininet> h1 ping -c 1 10.0.0.2
-mininet> h1 ping -c 1 10.0.0.2
-mininet> exit
+p4net> hosts
+p4net> switches
+p4net> h1 ping h2
+p4net> h1 cmd ip neigh
+p4net> pingall
+p4net> exit
 ```
 
-Exiting the CLI stops only the BMv2, controller, Mininet processes, interfaces, and temporary files owned by that run.
+`pingall` checks all 12 directed host pairs. The runtime starts P4Net in a worker thread and uses a Python fork server for pyroute2 namespace helpers. This leaves signal handling with the main thread. Exiting stops the Go controller first, then P4Net stops BMv2 and removes the links and namespaces. The runtime deletes the temporary logs and shell history.
 
 ## Tests
 
-Run the complete suite with:
+Run the complete suite from the repository root.
 
 ```sh
 make test
 ```
 
-The target compiles P4 with warnings treated as errors, builds and tests the Go controller, runs `go vet`, performs Python compile and structural checks, and then invokes the privileged BMv2/Mininet integration suite through `sudo`.
+The target compiles P4 with warnings treated as errors, builds and tests the Go controller, runs `go vet`, checks Python syntax and runs the Python unit tests. It then uses `sudo` to run `tests/integration.py` against a live P4Net topology with BMv2 and the Go controller.
 
 Packet tests verify exact output multiplicity and frame bytes for unknown unicast, broadcast, Ethernet multicast, known unicast, same-port pruning, MAC moves, invalid sources, IPv4, ARP, and custom EtherTypes. Learning convergence is synchronized by polling actual P4Runtime table readback. The suite also checks duplicate suppression, stale source-location removal, DigestListAck logic, exact PRE and DigestEntry state, normal cleanup, and startup-failure cleanup.
 
-Remove project-generated build output and Python caches with:
+Remove build output and Python caches while keeping the virtual environment.
 
 ```sh
 make clean

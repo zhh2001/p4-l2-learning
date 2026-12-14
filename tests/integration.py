@@ -1,14 +1,18 @@
 import collections
 import errno
+import json
 import os
 import secrets
 import selectors
 import signal
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,17 +22,21 @@ from scapy.packet import Raw
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MININET_DIR = ROOT / "mininet"
-sys.path.insert(0, str(MININET_DIR))
+sys.path.insert(0, str(ROOT))
 
-from runtime import (  # noqa: E402
-    P4RUNTIME_ADDRESS,
-    SWITCH_INTERFACES,
-    THRIFT_PORT,
+from network.runtime import (  # noqa: E402
+    CONTROL_PORTS,
+    NETNS_DIR,
     LearningSwitchRuntime,
+    configure_namespace_processes,
     process_is_alive,
-    split_address,
     tcp_port_open,
+    wait_until,
+)
+from network.topology import (  # noqa: E402
+    SWITCH_INTERFACES,
+    SWITCH_PORTS,
+    host_interface,
 )
 
 
@@ -98,6 +106,17 @@ def arp_frame(label, source, destination):
     return EthernetFrame(bytes(packet), token, source, destination, 0x0806)
 
 
+@contextmanager
+def host_namespace(host):
+    path = NETNS_DIR / host.namespace.name
+    with open("/proc/thread-self/ns/net", "rb") as original, path.open("rb") as target:
+        try:
+            os.setns(target.fileno(), os.CLONE_NEWNET)
+            yield host_interface(host)
+        finally:
+            os.setns(original.fileno(), os.CLONE_NEWNET)
+
+
 class PortCapture:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -112,16 +131,9 @@ class PortCapture:
 
     def __enter__(self):
         protocol = socket.htons(socket.ETH_P_ALL)
-        root_namespace = os.open("/proc/self/ns/net", os.O_RDONLY)
         try:
-            for port in range(1, 5):
-                host = self.runtime.hosts[f"h{port}"]
-                target_namespace = os.open(
-                    f"/proc/{host.shell.pid}/ns/net", os.O_RDONLY
-                )
-                try:
-                    os.setns(target_namespace, os.CLONE_NEWNET)
-                    interface = host.defaultIntf().name
+            for name, port in SWITCH_PORTS.items():
+                with host_namespace(self.runtime.hosts[name]) as interface:
                     capture = socket.socket(
                         socket.AF_PACKET,
                         socket.SOCK_RAW,
@@ -151,14 +163,9 @@ class PortCapture:
                         capture.close()
                         raise
                     self.sockets[port] = capture
-                finally:
-                    os.setns(root_namespace, os.CLONE_NEWNET)
-                    os.close(target_namespace)
         except BaseException as error:
             self.__exit__(type(error), error, error.__traceback__)
             raise
-        finally:
-            os.close(root_namespace)
         return self
 
     def __exit__(self, _exc_type, _exc_value, _traceback):
@@ -280,23 +287,10 @@ class PortCapture:
 
 
 def send_frame(host, frame):
-    interface = host.defaultIntf().name
-    root_namespace = os.open("/proc/self/ns/net", os.O_RDONLY)
-    target_namespace = None
-    try:
-        target_namespace = os.open(
-            f"/proc/{host.shell.pid}/ns/net",
-            os.O_RDONLY,
-        )
-        os.setns(target_namespace, os.CLONE_NEWNET)
+    with host_namespace(host) as interface:
         with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sender:
             sender.bind((interface, 0))
             sent = sender.send(frame)
-    finally:
-        os.setns(root_namespace, os.CLONE_NEWNET)
-        if target_namespace is not None:
-            os.close(target_namespace)
-        os.close(root_namespace)
     if sent != len(frame):
         raise AssertionError(
             f"packet sender on {host.name} sent {sent} of {len(frame)} bytes"
@@ -348,32 +342,123 @@ class RuntimeIntegrationTest(unittest.TestCase):
         if os.geteuid() != 0:
             raise unittest.SkipTest("runtime integration requires root privileges")
 
-    def test_failure_path_cleans_owned_resources(self):
-        runtime = LearningSwitchRuntime(ROOT)
-        self.addCleanup(runtime.stop)
-        runtime.device_config = runtime.runtime_dir / "missing.json"
-        runtime_dir = runtime.runtime_dir
-
-        with self.assertRaisesRegex(RuntimeError, "read device config"):
-            runtime.start()
-
+    def assert_clean_shutdown(self, runtime):
         self.assertTrue(runtime.cleanup_complete)
-        self.assertFalse(runtime_dir.exists())
-        for name, process, marker in runtime.processes:
-            self.assertIsNotNone(process.poll(), f"{name} process was not reaped")
+        self.assertFalse(runtime.runtime_dir.exists())
+        self.assertIsNotNone(runtime.controller.poll())
+        self.assertIsNotNone(runtime.bmv2.returncode())
+        self.assertEqual(set(runtime.process_markers), {"controller", "BMv2"})
+        for name, marker in runtime.process_markers.items():
             self.assertFalse(process_is_alive(marker), f"{name} process remains")
-        for name, marker in runtime.node_processes:
-            self.assertFalse(process_is_alive(marker), f"{name} shell remains")
-        grpc_host, grpc_port = split_address(P4RUNTIME_ADDRESS)
-        self.assertFalse(tcp_port_open(grpc_host, grpc_port))
-        self.assertFalse(tcp_port_open("127.0.0.1", THRIFT_PORT))
+        self.assert_network_removed()
+
+    def assert_network_removed(self):
+        for port in CONTROL_PORTS:
+            self.assertFalse(tcp_port_open(port), f"port {port} still listening")
+        for name in SWITCH_PORTS:
+            self.assertFalse((NETNS_DIR / name).exists(), f"{name} namespace remains")
         for interface in SWITCH_INTERFACES:
             with self.assertRaises(OSError):
                 socket.if_nametoindex(interface)
 
+    def test_cli_termination_during_switch_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with subprocess.Popen(
+                [sys.executable, "-m", "network.run"],
+                cwd=ROOT,
+                env={**os.environ, "TMPDIR": directory},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                text=True,
+            ) as cli:
+                # P4Net opens the switch log immediately before launching BMv2.
+                started = wait_until(
+                    lambda: any(Path(directory).glob("p4-l2-learning-*/s1.log"))
+                    or cli.poll() is not None,
+                    timeout=15,
+                    interval=0.01,
+                )
+                running = cli.poll() is None
+                cli.terminate()
+                try:
+                    output, _ = cli.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    cli.kill()
+                    cli.communicate()
+                    raise
+                self.assertTrue(started and running, output)
+                self.assertEqual(cli.returncode, 0, output)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("RuntimeWarning", output)
+                self.assertNotIn("p4net>", output)
+            self.assertFalse(list(Path(directory).glob("p4-l2-learning-*")))
+            self.assert_network_removed()
+
+    def test_failure_path_cleans_owned_resources(self):
+        runtime = LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime.stop)
+        runtime.device_config = runtime.runtime_dir / "missing.json"
+
+        with self.assertRaisesRegex(RuntimeError, "read device config"):
+            runtime.start()
+
+        self.assert_clean_shutdown(runtime)
+
+    def test_external_controller_and_host_links(self):
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        handlers = [signal.getsignal(sig) for sig in signals]
+        runtime = LearningSwitchRuntime(ROOT)
+        try:
+            runtime.start(enable_links=False)
+            self.assertEqual([signal.getsignal(sig) for sig in signals], handlers)
+            self.assertTrue(runtime.network.external_controller)
+            switch = runtime.bmv2
+            self.assertEqual(switch.device_id, 2)
+            self.assertEqual(switch.grpc_address, "127.0.0.1:50052")
+            self.assertEqual(switch.thrift_port, 9091)
+            args = Path(f"/proc/{switch.pid}/cmdline").read_bytes().split(b"\0")
+            self.assertIn(b"--no-p4", args)
+            self.assertEqual(
+                [args[i + 1] for i, arg in enumerate(args) if arg == b"-i"],
+                [f"{port}@s1-eth{port}".encode() for port in range(1, 5)],
+            )
+
+            for enabled in (False, True):
+                if enabled:
+                    runtime.enable_links()
+                for name, host in runtime.hosts.items():
+                    self.assertTrue(host.namespace.exists)
+                    self.assertEqual(host.namespace.name, name)
+                    link = host.exec(
+                        ["ip", "-j", "addr", "show", "dev", host_interface(host)],
+                        capture_output=True,
+                    )
+                    (info,) = json.loads(link.stdout)
+                    port = SWITCH_PORTS[name]
+                    self.assertEqual("UP" in info["flags"], enabled, name)
+                    self.assertEqual(info["address"], f"00:00:00:00:00:{port:02x}")
+                    self.assertEqual(
+                        [(ip["local"], ip["prefixlen"]) for ip in info["addr_info"]],
+                        [(f"10.0.0.{port}", 24)],
+                    )
+                    neighbors = host.exec(["ip", "-j", "neigh"], capture_output=True)
+                    self.assertEqual(json.loads(neighbors.stdout), [], name)
+            verification = runtime.query("--verify-only")
+            self.assertEqual(verification.returncode, 0, verification.stderr)
+            results = runtime.network.pingall()
+            self.assertEqual(len(results), 12)
+            self.assertTrue(all(results.values()), results)
+            for port in SWITCH_PORTS.values():
+                wait_for_learned(self, runtime, f"00:00:00:00:00:{port:02x}", port)
+        finally:
+            runtime.stop()
+
+        self.assert_clean_shutdown(runtime)
+
     def test_learning_flooding_moves_and_transparency(self):
         runtime = LearningSwitchRuntime(ROOT)
-        runtime_dir = runtime.runtime_dir
         try:
             runtime.start(enable_links=False)
             runtime.enable_links()
@@ -499,8 +584,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         finally:
             runtime.stop()
 
-        self.assertTrue(runtime.cleanup_complete)
-        self.assertFalse(runtime_dir.exists())
+        self.assert_clean_shutdown(runtime)
 
 
 def main():
@@ -526,4 +610,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_namespace_processes()
     main()

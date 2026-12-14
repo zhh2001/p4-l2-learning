@@ -1,194 +1,59 @@
-import importlib.util
-import subprocess
 import unittest
 from pathlib import Path
-from unittest import mock
+from tempfile import TemporaryDirectory
 
-
-ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "mininet" / "topology.py"
-SPEC = importlib.util.spec_from_file_location("learning_switch_topology", MODULE_PATH)
-TOPOLOGY = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(TOPOLOGY)
+from network.topology import (
+    P4RUNTIME_ADDRESS,
+    SWITCH_INTERFACES,
+    create_network,
+    create_topology,
+)
 
 
 class TopologyTest(unittest.TestCase):
     def setUp(self):
-        self.topology = TOPOLOGY.LearningSwitchTopo()
+        self.topology = create_topology()
+        self.topology.validate()
 
-    def test_has_one_switch_and_four_deterministic_hosts(self):
-        self.assertEqual(self.topology.switches(), ["s1"])
-        self.assertEqual(self.topology.hosts(), ["h1", "h2", "h3", "h4"])
+    def test_four_hosts_have_fixed_addresses(self):
+        hosts = self.topology.hosts
+        self.assertEqual(set(hosts), {"h1", "h2", "h3", "h4"})
+        for port in range(1, 5):
+            host = hosts[f"h{port}"]
+            self.assertEqual(host.ip, f"10.0.0.{port}/24")
+            self.assertEqual(host.mac, f"00:00:00:00:00:{port:02x}")
+            self.assertIsNone(host.ip6)
+            self.assertIsNone(host.default_route)
+
+    def test_links_bind_each_host_to_its_switch_port(self):
+        self.assertEqual(len(self.topology.links), 4)
+        ports = self.topology.port_assignments("s1")
+        self.assertEqual(set(ports), {1, 2, 3, 4})
+        for port, endpoint in ports.items():
+            self.assertEqual(endpoint.node, f"h{port}")
+            self.assertEqual(endpoint.port, 0)
+            self.assertEqual(endpoint.iface_name, f"h{port}-eth0")
         self.assertEqual(
-            {host: self.topology.nodeInfo(host) for host in self.topology.hosts()},
-            TOPOLOGY.HOSTS,
+            {link.b.iface_name for link in self.topology.links},
+            set(SWITCH_INTERFACES),
         )
 
-    def test_host_links_use_switch_ports_one_through_four(self):
-        self.assertEqual(len(self.topology.links()), 4)
-        for host, switch_port in TOPOLOGY.SWITCH_PORTS.items():
-            self.assertEqual(self.topology.port(host, "s1"), (0, switch_port))
+    def test_switch_uses_controller_endpoints(self):
+        self.assertEqual(list(self.topology.switches), ["s1"])
+        switch = self.topology.switches["s1"]
+        self.assertEqual(switch.arch, "v1model")
+        self.assertEqual(switch.device_id, 2)
+        self.assertEqual(switch.grpc_port, 50052)
+        self.assertEqual(switch.thrift_port, 9091)
+        self.assertEqual(P4RUNTIME_ADDRESS, "127.0.0.1:50052")
+        self.assertIsNone(switch.cpu_port)
 
-    def test_runtime_identifiers_are_deterministic(self):
-        self.assertEqual(TOPOLOGY.P4RUNTIME_ADDRESS, "127.0.0.1:50052")
-        self.assertEqual(TOPOLOGY.THRIFT_PORT, 9091)
-        self.assertEqual(TOPOLOGY.DEVICE_ID, 2)
-
-    def test_network_disables_automatic_mac_and_arp_configuration(self):
-        runtime_dir = ROOT / "runtime"
-        with mock.patch.object(TOPOLOGY, "Mininet") as mininet:
-            TOPOLOGY.create_network(runtime_dir)
-
-        options = mininet.call_args.kwargs
-        self.assertIs(options["host"], TOPOLOGY.QuietHost)
-        self.assertIsNone(options["controller"])
-        self.assertFalse(options["autoSetMacs"])
-        self.assertFalse(options["autoStaticArp"])
-        self.assertIsInstance(options["topo"], TOPOLOGY.LearningSwitchTopo)
-        self.assertIs(options["switch"].func, TOPOLOGY.P4RuntimeSwitch)
-        self.assertEqual(options["switch"].keywords["runtime_dir"], runtime_dir)
-
-
-class BMv2CommandTest(unittest.TestCase):
-    def test_command_binds_exact_data_and_control_ports(self):
-        interfaces = {port: f"s1-eth{port}" for port in range(1, 5)}
-        command = TOPOLOGY.bmv2_command(interfaces)
-        self.assertEqual(
-            command,
-            [
-                "simple_switch_grpc",
-                "-i",
-                "1@s1-eth1",
-                "-i",
-                "2@s1-eth2",
-                "-i",
-                "3@s1-eth3",
-                "-i",
-                "4@s1-eth4",
-                "--device-id",
-                "2",
-                "--thrift-port",
-                "9091",
-                "--log-console",
-                "--log-level",
-                "info",
-                "--no-p4",
-                "--",
-                "--grpc-server-addr",
-                "127.0.0.1:50052",
-            ],
-        )
-
-    def test_command_rejects_an_incomplete_port_set(self):
-        with self.assertRaisesRegex(ValueError, "interfaces"):
-            TOPOLOGY.bmv2_command(
-                {1: "s1-eth1", 2: "s1-eth2", 3: "s1-eth3"},
-            )
-
-    def test_command_rejects_a_mismatched_interface(self):
-        interfaces = {port: f"s1-eth{port}" for port in range(1, 5)}
-        interfaces[4] = "s1-eth3"
-        with self.assertRaisesRegex(ValueError, "interfaces"):
-            TOPOLOGY.bmv2_command(interfaces)
-
-    def test_switch_rejects_a_relative_runtime_directory(self):
-        with self.assertRaisesRegex(ValueError, "absolute"):
-            TOPOLOGY.P4RuntimeSwitch("s1", Path("runtime"))
-
-
-class BMv2LifecycleTest(unittest.TestCase):
-    def test_stop_terminates_only_the_owned_process(self):
-        process = mock.Mock()
-        process.poll.return_value = None
-        switch = mock.Mock(
-            process=process,
-            log_file=None,
-            spec=TOPOLOGY.P4RuntimeSwitch,
-        )
-
-        TOPOLOGY.P4RuntimeSwitch._stop_process(switch)
-
-        process.terminate.assert_called_once_with()
-        process.kill.assert_not_called()
-        process.wait.assert_called_once_with(timeout=2)
-        self.assertIsNone(switch.process)
-
-    def test_stop_escalates_when_graceful_shutdown_times_out(self):
-        process = mock.Mock()
-        process.poll.return_value = None
-        process.wait.side_effect = [subprocess.TimeoutExpired("bmv2", 2), None]
-        switch = mock.Mock(
-            process=process,
-            log_file=None,
-            spec=TOPOLOGY.P4RuntimeSwitch,
-        )
-
-        TOPOLOGY.P4RuntimeSwitch._stop_process(switch)
-
-        process.terminate.assert_called_once_with()
-        process.kill.assert_called_once_with()
-        self.assertEqual(process.wait.call_count, 2)
-        self.assertIsNone(switch.process)
-
-    def test_stop_retains_process_handle_if_kill_does_not_reap(self):
-        process = mock.Mock()
-        process.poll.return_value = None
-        process.wait.side_effect = [
-            subprocess.TimeoutExpired("bmv2", 2),
-            subprocess.TimeoutExpired("bmv2", 2),
-        ]
-        switch = mock.Mock(
-            process=process,
-            log_file=None,
-            spec=TOPOLOGY.P4RuntimeSwitch,
-        )
-
-        with self.assertRaises(subprocess.TimeoutExpired):
-            TOPOLOGY.P4RuntimeSwitch._stop_process(switch)
-
-        self.assertIs(switch.process, process)
-        process.terminate.assert_called_once_with()
-        process.kill.assert_called_once_with()
-
-    def test_stop_closes_the_log_if_the_process_disappears(self):
-        process = mock.Mock()
-        process.poll.return_value = None
-        process.terminate.side_effect = ProcessLookupError
-        log_file = mock.Mock()
-        switch = mock.Mock(
-            process=process,
-            log_file=log_file,
-            spec=TOPOLOGY.P4RuntimeSwitch,
-        )
-
-        TOPOLOGY.P4RuntimeSwitch._stop_process(switch)
-
-        log_file.close.assert_called_once_with()
-        self.assertIsNone(switch.log_file)
-
-    def test_stop_deletes_interfaces_after_process_cleanup_failure(self):
-        switch = object.__new__(TOPOLOGY.P4RuntimeSwitch)
-        with mock.patch.object(
-            TOPOLOGY.P4RuntimeSwitch,
-            "_stop_process",
-            side_effect=RuntimeError("stop failed"),
-        ), mock.patch.object(TOPOLOGY.Switch, "stop") as base_stop:
-            with self.assertRaisesRegex(RuntimeError, "stop failed"):
-                TOPOLOGY.P4RuntimeSwitch.stop(switch, deleteIntfs=True)
-
-        base_stop.assert_called_once_with(True)
-
-    def test_terminate_cleans_node_after_process_cleanup_failure(self):
-        switch = object.__new__(TOPOLOGY.P4RuntimeSwitch)
-        with mock.patch.object(
-            TOPOLOGY.P4RuntimeSwitch,
-            "_stop_process",
-            side_effect=RuntimeError("stop failed"),
-        ), mock.patch.object(TOPOLOGY.Switch, "terminate") as base_terminate:
-            with self.assertRaisesRegex(RuntimeError, "stop failed"):
-                TOPOLOGY.P4RuntimeSwitch.terminate(switch)
-
-        base_terminate.assert_called_once_with()
+    def test_pipeline_and_arbitration_belong_to_external_controller(self):
+        with TemporaryDirectory() as directory:
+            network = create_network(Path(directory))
+            self.assertTrue(network.external_controller)
+            self.assertIsNone(network.topology.switches["s1"].p4_src)
+            self.assertFalse(network.is_running)
 
 
 if __name__ == "__main__":

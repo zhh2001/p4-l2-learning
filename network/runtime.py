@@ -1,22 +1,51 @@
+import multiprocessing
 import os
 import socket
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from topology import (
-    HOSTS,
+from pyroute2 import config as netlink_config
+
+from .topology import (
+    DEVICE_ID,
+    GRPC_PORT,
     P4RUNTIME_ADDRESS,
+    SWITCH_INTERFACES,
     SWITCH_PORTS,
     THRIFT_PORT,
     create_network,
-    split_address,
-    tcp_port_open,
+    host_interface,
 )
 
 
-SWITCH_INTERFACES = tuple(f"s1-eth{port}" for port in SWITCH_PORTS.values())
+NETNS_DIR = Path("/var/run/netns")
+CONTROL_PORTS = (GRPC_PORT, THRIFT_PORT)
+
+
+def configure_namespace_processes():
+    # pyroute2 normally forks the caller. Use a single-threaded fork server
+    # for namespace helpers while P4Net starts in a worker thread.
+    multiprocessing.set_start_method("forkserver")
+    multiprocessing.set_forkserver_preload(["pyroute2", "p4net", "p4net.cli"])
+    netlink_config.child_process_mode = "mp"
+
+
+def tcp_port_open(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+        connection.settimeout(0.05)
+        return connection.connect_ex(("127.0.0.1", port)) == 0
+
+
+def existing_interfaces():
+    names = {name for _, name in socket.if_nameindex()}
+    return [name for name in SWITCH_INTERFACES if name in names]
+
+
+def existing_namespaces():
+    return [name for name in SWITCH_PORTS if (NETNS_DIR / name).exists()]
 
 
 def process_marker(pid):
@@ -52,7 +81,6 @@ class LearningSwitchRuntime:
         controller_binary=None,
         p4info=None,
         device_config=None,
-        switch_binary="simple_switch_grpc",
         startup_timeout=10.0,
     ):
         self.project_root = Path(project_root).resolve()
@@ -68,17 +96,14 @@ class LearningSwitchRuntime:
             device_config
             or self.project_root / "build" / "learning_switch.json"
         )
-        self.switch_binary = switch_binary
         self.startup_timeout = startup_timeout
         self._temporary = tempfile.TemporaryDirectory(prefix="p4-l2-learning-")
         self.runtime_dir = Path(self._temporary.name)
         self.network = None
         self.controller = None
         self.controller_was_ready = False
-        self.controller_log = None
-        self.processes = []
-        self.node_processes = []
-        self.resources_created = False
+        self.bmv2 = None
+        self.process_markers = {}
         self.links_enabled = False
         self.cleanup_complete = False
         self.last_log_tail = ""
@@ -98,41 +123,51 @@ class LearningSwitchRuntime:
 
     def _preflight(self):
         if os.geteuid() != 0:
-            raise PermissionError("Mininet runtime requires root privileges")
+            raise PermissionError("P4Net runtime requires root privileges")
         if not self.controller_binary.is_file():
             raise FileNotFoundError(
                 f"controller binary not found: {self.controller_binary}"
             )
-        existing = []
-        for interface in SWITCH_INTERFACES:
-            try:
-                socket.if_nametoindex(interface)
-            except OSError:
-                continue
-            existing.append(interface)
-        if existing:
-            raise RuntimeError(f"switch interfaces already exist: {existing}")
-
-        grpc_host, grpc_port = split_address(P4RUNTIME_ADDRESS)
-        occupied = [
-            f"{host}:{port}"
-            for host, port in (
-                (grpc_host, grpc_port),
-                ("127.0.0.1", THRIFT_PORT),
-            )
-            if tcp_port_open(host, port)
-        ]
+        interfaces = existing_interfaces()
+        if interfaces:
+            raise RuntimeError(f"switch interfaces already exist: {interfaces}")
+        namespaces = existing_namespaces()
+        if namespaces:
+            raise RuntimeError(f"host namespaces already exist: {namespaces}")
+        occupied = [port for port in CONTROL_PORTS if tcp_port_open(port)]
         if occupied:
             raise RuntimeError(f"control ports already in use: {occupied}")
 
     def _set_links(self, status):
-        for host in SWITCH_PORTS:
-            self.network[host].defaultIntf().ifconfig(status)
+        for host in self.network.hosts.values():
+            host.exec(["ip", "link", "set", host_interface(host), status])
         self.links_enabled = status == "up"
+
+    def _configure_hosts(self):
+        for host in self.network.hosts.values():
+            interface = host_interface(host)
+            host.exec(
+                ["ethtool", "-K", interface, "rx", "off", "tx", "off", "sg", "off"],
+                capture_output=True,
+            )
+            host.exec(
+                [
+                    "sysctl",
+                    "-q",
+                    "-w",
+                    "net.ipv6.conf.all.disable_ipv6=1",
+                    "net.ipv6.conf.default.disable_ipv6=1",
+                    "net.ipv6.conf.lo.disable_ipv6=1",
+                ]
+            )
 
     def _controller_command(self, *extra):
         return [
             str(self.controller_binary),
+            "--address",
+            P4RUNTIME_ADDRESS,
+            "--device-id",
+            str(DEVICE_ID),
             "--p4info",
             str(self.p4info),
             "--device-config",
@@ -142,20 +177,18 @@ class LearningSwitchRuntime:
 
     def _start_controller(self):
         log_path = self.runtime_dir / "controller.log"
-        self.controller_log = log_path.open("w", encoding="utf-8")
-        self.controller = subprocess.Popen(
-            self._controller_command(),
-            cwd=self.project_root,
-            stdout=self.controller_log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        self.processes.append(
-            ("controller", self.controller, process_marker(self.controller.pid))
-        )
+        with log_path.open("w", encoding="utf-8") as log:
+            self.controller = subprocess.Popen(
+                self._controller_command(),
+                cwd=self.project_root,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        self.process_markers["controller"] = process_marker(self.controller.pid)
 
-    def _log_tail(self, lines=20):
-        path = self.runtime_dir / "controller.log"
+    def _log_tail(self, filename="controller.log", lines=20):
+        path = self.runtime_dir / filename
         try:
             content = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except FileNotFoundError:
@@ -198,33 +231,29 @@ class LearningSwitchRuntime:
         if not self.links_enabled:
             self._set_links("up")
 
+    def _start_network(self):
+        # Keep P4Net's automatic signal handlers off the main thread.
+        # The caller owns shutdown and stops the controller before BMv2.
+        with ThreadPoolExecutor(max_workers=1) as startup:
+            startup.submit(self.network.start).result()
+
+        self.bmv2 = self.network.switch("s1").bmv2
+        self.process_markers["BMv2"] = process_marker(self.bmv2.pid)
+
+        # P4Net brings up both ends of each link. Gate the hosts while BMv2
+        # still has no pipeline, before the controller installs it.
+        self._set_links("down")
+        self._configure_hosts()
+
     def start(self, enable_links=True):
-        if self.cleanup_complete or self._temporary is None:
+        if self._temporary is None:
             raise RuntimeError("runtime is closed")
-        if self.resources_created:
+        if self.network is not None:
             raise RuntimeError("runtime is already started")
         try:
             self._preflight()
-            self.network = create_network(
-                self.runtime_dir,
-                switch_binary=self.switch_binary,
-                build=False,
-            )
-            self.resources_created = True
-            self.network.build()
-            for node in [*self.network.hosts, *self.network.switches]:
-                shell = getattr(node, "shell", None)
-                if shell is not None:
-                    self.node_processes.append(
-                        (node.name, process_marker(shell.pid))
-                    )
-            # Gate host transmission without lowering BMv2-facing interfaces.
-            self._set_links("down")
-            self.network.start()
-            switch_process = self.network["s1"].process
-            self.processes.append(
-                ("BMv2", switch_process, process_marker(switch_process.pid))
-            )
+            self.network = create_network(self.runtime_dir)
+            self._start_network()
             self._start_controller()
             self._wait_controller_ready()
             verification = self.query("--verify-only")
@@ -233,9 +262,11 @@ class LearningSwitchRuntime:
                 raise RuntimeError(f"startup state verification failed: {detail}")
             if enable_links:
                 self.enable_links()
+            else:
+                self.ensure_controller_alive()
             return self
         except BaseException as error:
-            self.last_log_tail = self._log_tail()
+            self.last_log_tail = self._log_tail() or self._log_tail("s1.log")
             try:
                 self.stop()
             except Exception as cleanup_error:
@@ -266,7 +297,9 @@ class LearningSwitchRuntime:
                 self.controller.wait(timeout=2)
         else:
             self.controller.wait()
-        if self.controller_was_ready and not was_running:
+        unexpected_exit = self.controller_was_ready and not was_running
+        self.controller_was_ready = False
+        if unexpected_exit:
             detail = self._log_tail()
             message = (
                 "controller exited unexpectedly with status "
@@ -280,75 +313,27 @@ class LearningSwitchRuntime:
                 f"controller stopped with status {self.controller.returncode}"
             )
 
-    def _fallback_stop_nodes(self):
-        if self.network is None:
-            return
-        errors = []
-        for switch in self.network.switches:
-            try:
-                switch.stop()
-            except Exception as error:
-                errors.append(f"stop {switch.name}: {error}")
-            try:
-                switch.terminate()
-            except Exception as error:
-                errors.append(f"terminate {switch.name}: {error}")
-        for host in self.network.hosts:
-            try:
-                host.terminate()
-            except Exception as error:
-                errors.append(f"terminate {host.name}: {error}")
-        if errors:
-            raise RuntimeError("; ".join(errors))
-
     def _check_cleanup(self):
         errors = []
-        if self.processes:
-            if not wait_until(
-                lambda: all(
-                    not process_is_alive(marker)
-                    for _name, _process, marker in self.processes
-                ),
-                2.0,
-            ):
-                alive = [
-                    name
-                    for name, _process, marker in self.processes
-                    if process_is_alive(marker)
-                ]
-                errors.append(f"owned processes remain: {alive}")
-        if self.node_processes:
-            if not wait_until(
-                lambda: all(
-                    not process_is_alive(marker)
-                    for _name, marker in self.node_processes
-                ),
-                2.0,
-            ):
-                alive = [
-                    name
-                    for name, marker in self.node_processes
-                    if process_is_alive(marker)
-                ]
-                errors.append(f"Mininet node processes remain: {alive}")
-
-        grpc_host, grpc_port = split_address(P4RUNTIME_ADDRESS)
-        endpoints = ((grpc_host, grpc_port), ("127.0.0.1", THRIFT_PORT))
-        if self.processes and not wait_until(
-            lambda: all(not tcp_port_open(host, port) for host, port in endpoints),
+        alive = [
+            name
+            for name, marker in self.process_markers.items()
+            if process_is_alive(marker)
+        ]
+        if alive:
+            errors.append(f"owned processes remain: {alive}")
+        if self.bmv2 is not None and not wait_until(
+            lambda: all(not tcp_port_open(port) for port in CONTROL_PORTS),
             2.0,
         ):
             errors.append("control ports remain open")
-
-        existing = []
-        for interface in SWITCH_INTERFACES:
-            try:
-                socket.if_nametoindex(interface)
-            except OSError:
-                continue
-            existing.append(interface)
-        if self.resources_created and existing:
-            errors.append(f"switch interfaces remain: {existing}")
+        if self.network is not None:
+            interfaces = existing_interfaces()
+            if interfaces:
+                errors.append(f"switch interfaces remain: {interfaces}")
+            namespaces = existing_namespaces()
+            if namespaces:
+                errors.append(f"host namespaces remain: {namespaces}")
         return errors
 
     def stop(self):
@@ -363,19 +348,9 @@ class LearningSwitchRuntime:
         if self.network is not None:
             try:
                 self.network.stop()
+                self.links_enabled = False
             except Exception as error:
-                errors.append(f"stop Mininet: {error}")
-                try:
-                    self._fallback_stop_nodes()
-                except Exception as fallback_error:
-                    errors.append(f"fallback Mininet cleanup: {fallback_error}")
-
-        if self.controller_log is not None:
-            try:
-                self.controller_log.close()
-            except OSError as error:
-                errors.append(f"close controller log: {error}")
-            self.controller_log = None
+                errors.append(f"stop P4Net: {error}")
 
         errors.extend(self._check_cleanup())
         if self._temporary is not None:
@@ -393,4 +368,4 @@ class LearningSwitchRuntime:
     def hosts(self):
         if self.network is None:
             return {}
-        return {name: self.network[name] for name in HOSTS}
+        return self.network.hosts
