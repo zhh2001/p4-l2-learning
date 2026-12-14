@@ -197,6 +197,18 @@ class LearningSwitchRuntime:
             return ""
         return "\n".join(content[-lines:])
 
+    def _diagnostic_log(self, *filenames):
+        errors = []
+        for filename in filenames:
+            try:
+                tail = self._log_tail(filename)
+            except OSError as error:
+                errors.append(f"cannot read {filename}: {error}")
+                continue
+            if tail:
+                return tail
+        return "\n".join(errors)
+
     def _wait_controller_ready(self):
         def ready():
             self._ensure_switch_alive()
@@ -232,10 +244,7 @@ class LearningSwitchRuntime:
         if status is None or status in expected_statuses:
             return None
         message = f"BMv2 exited unexpectedly with status {status}"
-        try:
-            detail = self._log_tail("s1.log")
-        except OSError as error:
-            detail = f"cannot read s1.log: {error}"
+        detail = self._diagnostic_log("s1.log")
         return f"{message}\n{detail}" if detail else message
 
     def _ensure_switch_alive(self):
@@ -272,6 +281,13 @@ class LearningSwitchRuntime:
         self._set_links("down")
         self._configure_hosts()
 
+    def _rollback_startup(self):
+        try:
+            if not self._switch_exit_reported:
+                self.last_log_tail = self._diagnostic_log("controller.log", "s1.log")
+        finally:
+            self.stop()
+
     def start(self, enable_links=True):
         if self._temporary is None:
             raise RuntimeError("runtime is closed")
@@ -294,10 +310,8 @@ class LearningSwitchRuntime:
                 self.ensure_running()
             return self
         except BaseException as error:
-            if not self._switch_exit_reported:
-                self.last_log_tail = self._log_tail() or self._log_tail("s1.log")
             try:
-                self.stop()
+                self._rollback_startup()
             except Exception as cleanup_error:
                 raise RuntimeError(
                     f"runtime startup failed: {error}; cleanup failed: {cleanup_error}"
@@ -329,7 +343,7 @@ class LearningSwitchRuntime:
         unexpected_exit = self.controller_was_ready and not was_running
         self.controller_was_ready = False
         if unexpected_exit:
-            detail = self._log_tail()
+            detail = self._diagnostic_log("controller.log")
             message = (
                 "controller exited unexpectedly with status "
                 f"{self.controller.returncode}"

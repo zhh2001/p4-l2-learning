@@ -53,6 +53,37 @@ class RuntimeStartupTest(unittest.TestCase):
         self.create.assert_not_called()
         self.network.stop.assert_not_called()
 
+    def test_unreadable_switch_log_preserves_startup_error_and_cleanup(self):
+        error = RuntimeError("network startup failed")
+        self.network.start.side_effect = error
+        (self.runtime.runtime_dir / "s1.log").mkdir()
+
+        with self.assertRaisesRegex(RuntimeError, "network startup failed") as raised:
+            self.runtime.start()
+
+        self.assertIs(raised.exception.__cause__, error)
+        self.assertIn("cannot read s1.log", str(raised.exception))
+        self.network.stop.assert_called_once_with()
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+
+    def test_unreadable_controller_log_fails_readiness_and_keeps_switch_log(self):
+        (self.runtime.runtime_dir / "controller.log").mkdir()
+        (self.runtime.runtime_dir / "s1.log").write_text("switch started\n")
+        self.runtime.controller = mock.Mock(returncode=0)
+        self.runtime.controller.poll.return_value = None
+
+        with mock.patch.object(self.runtime, "_start_controller"):
+            with self.assertRaisesRegex(RuntimeError, "controller.log") as raised:
+                self.runtime.start()
+
+        self.assertIsInstance(raised.exception.__cause__, IsADirectoryError)
+        self.assertIn("switch started", str(raised.exception))
+        self.assertFalse(self.runtime.controller_was_ready)
+        self.runtime.controller.terminate.assert_called_once_with()
+        self.network.stop.assert_called_once_with()
+        self.assertTrue(self.runtime.cleanup_complete)
+
     def test_failed_verification_never_enables_hosts(self):
         def start_controller():
             for name, host in self.network.hosts.items():
@@ -88,6 +119,20 @@ class RuntimeStartupTest(unittest.TestCase):
         self.assertEqual(
             events.mock_calls, [mock.call.wait(timeout=10), mock.call.stop()]
         )
+
+    def test_unreadable_log_preserves_controller_exit_status(self):
+        (self.runtime.runtime_dir / "controller.log").mkdir()
+        self.runtime.controller = mock.Mock(returncode=17)
+        self.runtime.controller.poll.return_value = 17
+        self.runtime.controller_was_ready = True
+
+        with self.assertRaisesRegex(
+            RuntimeError, "controller exited unexpectedly with status 17"
+        ) as raised:
+            self.runtime.stop()
+
+        self.assertIn("cannot read controller.log", str(raised.exception))
+        self.assertFalse(self.runtime.runtime_dir.exists())
 
     def test_switch_exit_prevents_controller_start(self):
         self.bmv2.returncode.return_value = 17

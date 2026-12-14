@@ -404,6 +404,21 @@ class RuntimeIntegrationTest(unittest.TestCase):
 
         self.assert_clean_shutdown(runtime)
 
+    def test_controller_log_failure_cleans_running_network(self):
+        runtime = LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime.stop)
+        (runtime.runtime_dir / "controller.log").mkdir()
+
+        with self.assertRaisesRegex(RuntimeError, "controller.log") as raised:
+            runtime.start()
+
+        self.assertIsInstance(raised.exception.__cause__, IsADirectoryError)
+        self.assertIsNone(runtime.controller)
+        self.assertIsNotNone(runtime.bmv2.returncode())
+        self.assertTrue(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
+        self.assert_network_removed()
+
     def test_switch_exit_prevents_traffic_and_still_cleans_up(self):
         runtime = LearningSwitchRuntime(ROOT)
         self.addCleanup(runtime.stop)
