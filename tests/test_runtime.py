@@ -134,6 +134,67 @@ class RuntimeStartupTest(unittest.TestCase):
         self.assertIn("cannot read controller.log", str(raised.exception))
         self.assertFalse(self.runtime.runtime_dir.exists())
 
+    def test_controller_exit_during_startup_is_reported_once(self):
+        (self.runtime.runtime_dir / "controller.log").write_text("controller ready\n")
+        self.runtime.controller = mock.Mock(returncode=0)
+        self.runtime.controller.poll.side_effect = (
+            lambda: 0 if self.runtime.controller_was_ready else None
+        )
+
+        with mock.patch.object(self.runtime, "_start_controller"):
+            with self.assertRaisesRegex(
+                RuntimeError, "runtime startup failed"
+            ) as raised:
+                self.runtime.start()
+
+        message = str(raised.exception)
+        self.assertIn("controller exited unexpectedly with status 0", message)
+        self.assertEqual(message.count("status 0"), 1)
+        self.assertEqual(message.count("controller ready"), 1)
+        self.assertNotIn("cleanup failed", message)
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.network.stop.assert_called_once_with()
+
+    def test_controller_exit_and_cleanup_failure_allow_cleanup_retry(self):
+        self.runtime.controller = mock.Mock(returncode=17)
+        self.runtime.controller.poll.return_value = 17
+        self.runtime.controller_was_ready = True
+        self.runtime.network = self.network
+        self.network.stop.side_effect = [RuntimeError("busy namespace"), None]
+
+        with self.assertRaisesRegex(
+            RuntimeError, "controller exited unexpectedly"
+        ) as raised:
+            self.runtime.stop()
+
+        self.assertIn(
+            "cleanup failed: stop P4Net: busy namespace", str(raised.exception)
+        )
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.assertEqual(self.network.stop.call_count, 2)
+
+    def test_controller_exit_after_stop_timeout_allows_cleanup_retry(self):
+        process = mock.Mock(returncode=-signal.SIGKILL)
+        process.poll.side_effect = [None, -signal.SIGKILL]
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired("controller", 10),
+            subprocess.TimeoutExpired("controller", 2),
+            -signal.SIGKILL,
+        ]
+        self.runtime.controller = process
+        self.runtime.controller_was_ready = True
+
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: stop controller"):
+            self.runtime.stop()
+
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+        process.terminate.assert_called_once_with()
+        process.kill.assert_called_once_with()
+
     def test_switch_exit_prevents_controller_start(self):
         self.bmv2.returncode.return_value = 17
         (self.runtime.runtime_dir / "s1.log").write_text("switch failure\n")
@@ -267,8 +328,22 @@ class RuntimeLifecycleTest(unittest.TestCase):
             runtime.stop()
 
         self.assertIn("digest stream failed", str(raised.exception))
-        process.wait.assert_called_once_with()
         self.assertFalse(runtime_dir.exists())
+        self.assertTrue(runtime.cleanup_complete)
+        runtime.stop()
+        process.wait.assert_called_once_with()
+
+    def test_nonzero_controller_status_after_termination_is_reported(self):
+        runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        runtime.controller = mock.Mock(returncode=-signal.SIGKILL)
+        runtime.controller.poll.return_value = None
+
+        with self.assertRaisesRegex(RuntimeError, "controller stopped with status -9"):
+            runtime.stop()
+
+        runtime.controller.wait.assert_called_once_with(timeout=10)
+        self.assertTrue(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
 
     def test_controller_readiness_is_recorded(self):
         runtime = RUNTIME.LearningSwitchRuntime(ROOT)

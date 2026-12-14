@@ -419,6 +419,19 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertFalse(runtime.runtime_dir.exists())
         self.assert_network_removed()
 
+    def test_query_reports_controller_exit_without_repeating_it_at_shutdown(self):
+        runtime = LearningSwitchRuntime(ROOT)
+        with runtime:
+            runtime.controller.kill()
+            self.assertEqual(runtime.controller.wait(timeout=5), -signal.SIGKILL)
+            with self.assertRaisesRegex(
+                RuntimeError, "controller exited unexpectedly with status -9"
+            ) as raised:
+                runtime.query("--verify-only")
+
+        self.assertIn("controller ready", str(raised.exception))
+        self.assert_clean_shutdown(runtime)
+
     def test_switch_exit_prevents_traffic_and_still_cleans_up(self):
         runtime = LearningSwitchRuntime(ROOT)
         self.addCleanup(runtime.stop)

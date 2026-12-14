@@ -103,6 +103,7 @@ class LearningSwitchRuntime:
         self.network = None
         self.controller = None
         self.controller_was_ready = False
+        self._controller_exit_reported = False
         self.bmv2 = None
         self._switch_exit_reported = False
         self.process_markers = {}
@@ -116,11 +117,9 @@ class LearningSwitchRuntime:
     def __exit__(self, _exc_type, _exc_value, _traceback):
         try:
             self.stop()
-        except Exception as cleanup_error:
+        except Exception as stop_error:
             if _exc_value is not None:
-                raise RuntimeError(
-                    f"{_exc_value}; runtime cleanup failed: {cleanup_error}"
-                ) from _exc_value
+                raise RuntimeError(f"{_exc_value}; {stop_error}") from _exc_value
             raise
 
     def _preflight(self):
@@ -255,11 +254,19 @@ class LearningSwitchRuntime:
             self._switch_exit_reported = True
             raise RuntimeError(message)
 
+    def _controller_exit_message(self):
+        status = self.controller.returncode
+        message = f"controller exited unexpectedly with status {status}"
+        detail = self._diagnostic_log("controller.log")
+        return f"{message}; log tail:\n{detail}" if detail else message
+
     def ensure_running(self):
         self._ensure_switch_alive()
-        if self.controller is None or self.controller.poll() is not None:
-            status = None if self.controller is None else self.controller.returncode
-            raise RuntimeError(f"controller is not running; status {status}")
+        if self.controller is None:
+            raise RuntimeError("controller has not started")
+        if self.controller.poll() is not None:
+            self._controller_exit_reported = True
+            raise RuntimeError(self._controller_exit_message())
 
     def enable_links(self):
         self.ensure_running()
@@ -283,7 +290,7 @@ class LearningSwitchRuntime:
 
     def _rollback_startup(self):
         try:
-            if not self._switch_exit_reported:
+            if not (self._switch_exit_reported or self._controller_exit_reported):
                 self.last_log_tail = self._diagnostic_log("controller.log", "s1.log")
         finally:
             self.stop()
@@ -312,9 +319,9 @@ class LearningSwitchRuntime:
         except BaseException as error:
             try:
                 self._rollback_startup()
-            except Exception as cleanup_error:
+            except Exception as stop_error:
                 raise RuntimeError(
-                    f"runtime startup failed: {error}; cleanup failed: {cleanup_error}"
+                    f"runtime startup failed: {error}; {stop_error}"
                 ) from error
             if not isinstance(error, Exception):
                 raise
@@ -325,6 +332,9 @@ class LearningSwitchRuntime:
         if self.controller is None:
             return
         was_running = self.controller.poll() is None
+        unexpected_exit = self.controller_was_ready and not was_running
+        # A requested exit may finish after wait() times out, before a retry.
+        self.controller_was_ready = False
         if was_running:
             try:
                 self.controller.terminate()
@@ -340,21 +350,10 @@ class LearningSwitchRuntime:
                 self.controller.wait(timeout=2)
         else:
             self.controller.wait()
-        unexpected_exit = self.controller_was_ready and not was_running
-        self.controller_was_ready = False
-        if unexpected_exit:
-            detail = self._diagnostic_log("controller.log")
-            message = (
-                "controller exited unexpectedly with status "
-                f"{self.controller.returncode}"
-            )
-            if detail:
-                message += f"; log tail:\n{detail}"
-            raise RuntimeError(message)
+        if unexpected_exit and not self._controller_exit_reported:
+            return self._controller_exit_message()
         if was_running and self.controller.returncode != 0:
-            raise RuntimeError(
-                f"controller stopped with status {self.controller.returncode}"
-            )
+            return f"controller stopped with status {self.controller.returncode}"
 
     def _check_cleanup(self):
         errors = []
@@ -382,11 +381,14 @@ class LearningSwitchRuntime:
     def stop(self):
         if self.cleanup_complete:
             return
-        errors = []
+        failures = []
+        cleanup_errors = []
         try:
-            self._stop_controller()
+            controller_failure = self._stop_controller()
+            if controller_failure:
+                failures.append(controller_failure)
         except Exception as error:
-            errors.append(f"stop controller: {error}")
+            cleanup_errors.append(f"stop controller: {error}")
 
         switch_failure = None
         if self.network is not None:
@@ -398,27 +400,29 @@ class LearningSwitchRuntime:
                 self.network.stop()
                 self.links_enabled = False
             except Exception as error:
-                errors.append(f"stop P4Net: {error}")
+                cleanup_errors.append(f"stop P4Net: {error}")
             # A dying switch may become waitable only during network.stop().
             if check_switch and switch_failure is None:
                 switch_failure = self._switch_failure(
                     expected_statuses=(0, -signal.SIGTERM)
                 )
+            if switch_failure:
+                self._switch_exit_reported = True
+                failures.append(switch_failure)
 
-        errors.extend(self._check_cleanup())
+        cleanup_errors.extend(self._check_cleanup())
         if self._temporary is not None:
             try:
                 self._temporary.cleanup()
             except OSError as error:
-                errors.append(f"remove runtime directory: {error}")
+                cleanup_errors.append(f"remove runtime directory: {error}")
             self._temporary = None
 
-        self.cleanup_complete = not errors
-        if switch_failure is not None:
-            self._switch_exit_reported = True
-            errors.insert(0, switch_failure)
-        if errors:
-            raise RuntimeError("; ".join(errors))
+        self.cleanup_complete = not cleanup_errors
+        if cleanup_errors:
+            failures.append("runtime cleanup failed: " + "; ".join(cleanup_errors))
+        if failures:
+            raise RuntimeError("; ".join(failures))
 
     @property
     def hosts(self):
