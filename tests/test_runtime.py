@@ -19,7 +19,9 @@ class RuntimeStartupTest(unittest.TestCase):
             f"h{i}": mock.Mock(interfaces={f"h{i}-eth0": f"10.0.0.{i}/24"})
             for i in range(1, 5)
         }
-        self.network.switch.return_value.bmv2.pid = 123
+        self.bmv2 = self.network.switch.return_value.bmv2
+        self.bmv2.pid = 123
+        self.bmv2.returncode.return_value = None
         self.create = self.enterContext(
             mock.patch.object(RUNTIME, "create_network", return_value=self.network)
         )
@@ -87,6 +89,59 @@ class RuntimeStartupTest(unittest.TestCase):
             events.mock_calls, [mock.call.wait(timeout=10), mock.call.stop()]
         )
 
+    def test_switch_exit_prevents_controller_start(self):
+        self.bmv2.returncode.return_value = 17
+        (self.runtime.runtime_dir / "s1.log").write_text("switch failure\n")
+        with mock.patch.object(self.runtime, "_start_controller") as start:
+            with self.assertRaisesRegex(
+                RuntimeError, "BMv2 exited unexpectedly with status 17"
+            ) as raised:
+                self.runtime.start()
+
+        start.assert_not_called()
+        self.assertEqual(str(raised.exception).count("switch failure"), 1)
+        self.network.stop.assert_called_once_with()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_switch_exit_interrupts_controller_readiness_wait(self):
+        self.runtime.bmv2 = self.bmv2
+        self.bmv2.returncode.return_value = -9
+        with self.assertRaisesRegex(RuntimeError, "BMv2 exited unexpectedly"):
+            self.runtime._wait_controller_ready()
+        self.assertFalse(self.runtime.controller_was_ready)
+
+    def test_stop_reports_an_unexpected_clean_switch_exit_only_once(self):
+        self.runtime.network = self.network
+        self.runtime.bmv2 = self.bmv2
+        self.bmv2.returncode.return_value = 0
+        (self.runtime.runtime_dir / "s1.log").write_text("last switch message\n")
+        with self.assertRaisesRegex(
+            RuntimeError, "BMv2 exited unexpectedly with status 0"
+        ) as raised:
+            self.runtime.stop()
+
+        self.assertIn("last switch message", str(raised.exception))
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+        self.runtime.stop()
+        self.network.stop.assert_called_once_with()
+
+    def test_stop_reports_switch_exit_that_finishes_during_shutdown(self):
+        self.runtime.network = self.network
+        self.runtime.bmv2 = self.bmv2
+
+        def finish_exit():
+            self.bmv2.returncode.return_value = -signal.SIGKILL
+
+        self.network.stop.side_effect = finish_exit
+        with self.assertRaisesRegex(
+            RuntimeError, "BMv2 exited unexpectedly with status -9"
+        ):
+            self.runtime.stop()
+
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+
     def test_interrupted_controller_start_keeps_links_down(self):
         def start_controller():
             signal.raise_signal(signal.SIGTERM)
@@ -98,7 +153,7 @@ class RuntimeStartupTest(unittest.TestCase):
                 self.runtime, "_start_controller", side_effect=start_controller
             ),
             mock.patch.object(self.runtime, "_wait_controller_ready"),
-            mock.patch.object(self.runtime, "ensure_controller_alive"),
+            mock.patch.object(self.runtime, "ensure_running"),
             mock.patch.object(self.runtime, "query", return_value=mock.Mock(returncode=0)),
             mock.patch.object(self.runtime, "enable_links") as enable,
         ):
@@ -172,6 +227,8 @@ class RuntimeLifecycleTest(unittest.TestCase):
 
     def test_controller_readiness_is_recorded(self):
         runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        runtime.bmv2 = mock.Mock()
+        runtime.bmv2.returncode.return_value = None
         process = mock.Mock()
         process.poll.return_value = None
         runtime.controller = process

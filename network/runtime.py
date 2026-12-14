@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -103,6 +104,7 @@ class LearningSwitchRuntime:
         self.controller = None
         self.controller_was_ready = False
         self.bmv2 = None
+        self._switch_exit_reported = False
         self.process_markers = {}
         self.links_enabled = False
         self.cleanup_complete = False
@@ -197,6 +199,7 @@ class LearningSwitchRuntime:
 
     def _wait_controller_ready(self):
         def ready():
+            self._ensure_switch_alive()
             if self.controller.poll() is not None:
                 return True
             return "controller ready" in self._log_tail()
@@ -212,6 +215,7 @@ class LearningSwitchRuntime:
         self.controller_was_ready = True
 
     def query(self, *arguments, timeout=5.0):
+        self.ensure_running()
         return subprocess.run(
             self._controller_command(*arguments),
             cwd=self.project_root,
@@ -221,15 +225,38 @@ class LearningSwitchRuntime:
             timeout=timeout,
         )
 
-    def ensure_controller_alive(self):
+    def _switch_failure(self, expected_statuses=()):
+        if self.bmv2 is None:
+            return None
+        status = self.bmv2.returncode()
+        if status is None or status in expected_statuses:
+            return None
+        message = f"BMv2 exited unexpectedly with status {status}"
+        try:
+            detail = self._log_tail("s1.log")
+        except OSError as error:
+            detail = f"cannot read s1.log: {error}"
+        return f"{message}\n{detail}" if detail else message
+
+    def _ensure_switch_alive(self):
+        if self.bmv2 is None:
+            raise RuntimeError("BMv2 has not started")
+        message = self._switch_failure()
+        if message:
+            self._switch_exit_reported = True
+            raise RuntimeError(message)
+
+    def ensure_running(self):
+        self._ensure_switch_alive()
         if self.controller is None or self.controller.poll() is not None:
             status = None if self.controller is None else self.controller.returncode
             raise RuntimeError(f"controller is not running; status {status}")
 
     def enable_links(self):
-        self.ensure_controller_alive()
+        self.ensure_running()
         if not self.links_enabled:
             self._set_links("up")
+            self.ensure_running()
 
     def _start_network(self):
         # Keep P4Net's automatic signal handlers off the main thread.
@@ -254,6 +281,7 @@ class LearningSwitchRuntime:
             self._preflight()
             self.network = create_network(self.runtime_dir)
             self._start_network()
+            self._ensure_switch_alive()
             self._start_controller()
             self._wait_controller_ready()
             verification = self.query("--verify-only")
@@ -263,10 +291,11 @@ class LearningSwitchRuntime:
             if enable_links:
                 self.enable_links()
             else:
-                self.ensure_controller_alive()
+                self.ensure_running()
             return self
         except BaseException as error:
-            self.last_log_tail = self._log_tail() or self._log_tail("s1.log")
+            if not self._switch_exit_reported:
+                self.last_log_tail = self._log_tail() or self._log_tail("s1.log")
             try:
                 self.stop()
             except Exception as cleanup_error:
@@ -345,12 +374,22 @@ class LearningSwitchRuntime:
         except Exception as error:
             errors.append(f"stop controller: {error}")
 
+        switch_failure = None
         if self.network is not None:
+            # Any exit before P4Net sends SIGTERM is unexpected, even status 0.
+            check_switch = self.network.is_running and not self._switch_exit_reported
+            if check_switch:
+                switch_failure = self._switch_failure()
             try:
                 self.network.stop()
                 self.links_enabled = False
             except Exception as error:
                 errors.append(f"stop P4Net: {error}")
+            # A dying switch may become waitable only during network.stop().
+            if check_switch and switch_failure is None:
+                switch_failure = self._switch_failure(
+                    expected_statuses=(0, -signal.SIGTERM)
+                )
 
         errors.extend(self._check_cleanup())
         if self._temporary is not None:
@@ -361,6 +400,9 @@ class LearningSwitchRuntime:
             self._temporary = None
 
         self.cleanup_complete = not errors
+        if switch_failure is not None:
+            self._switch_exit_reported = True
+            errors.insert(0, switch_failure)
         if errors:
             raise RuntimeError("; ".join(errors))
 

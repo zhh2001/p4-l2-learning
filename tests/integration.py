@@ -301,7 +301,6 @@ def wait_for_learned(test, runtime, mac, port, timeout=4.0):
     deadline = time.monotonic() + timeout
     last_detail = "no readback attempted"
     while True:
-        runtime.ensure_controller_alive()
         result = runtime.query(
             "--expect-mac",
             mac,
@@ -324,7 +323,6 @@ def assert_absent_for(test, runtime, mac, duration=0.6):
     deadline = time.monotonic() + duration
     attempts = 0
     while True:
-        runtime.ensure_controller_alive()
         result = runtime.query("--expect-absent-mac", mac)
         attempts += 1
         if result.returncode != 0:
@@ -404,6 +402,23 @@ class RuntimeIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "read device config"):
             runtime.start()
 
+        self.assert_clean_shutdown(runtime)
+
+    def test_switch_exit_prevents_traffic_and_still_cleans_up(self):
+        runtime = LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime.stop)
+        runtime.start(enable_links=False)
+        runtime.bmv2.kill()
+        self.assertEqual(runtime.bmv2.returncode(), -signal.SIGKILL)
+        self.assertIsNone(runtime.controller.poll())
+
+        with self.assertRaisesRegex(RuntimeError, "BMv2 exited unexpectedly"):
+            runtime.enable_links()
+        self.assertFalse(runtime.links_enabled)
+        with self.assertRaisesRegex(RuntimeError, "BMv2 exited unexpectedly"):
+            runtime.query("--verify-only")
+
+        runtime.stop()
         self.assert_clean_shutdown(runtime)
 
     def test_external_controller_and_host_links(self):
@@ -580,7 +595,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
                 for mac, port in ((MAC1, 3), (MAC2, 2), (MAC3, 3), (MAC4, 4)):
                     wait_for_learned(self, runtime, mac, port)
                 capture.assert_stable(self)
-                runtime.ensure_controller_alive()
+                runtime.ensure_running()
         finally:
             runtime.stop()
 
