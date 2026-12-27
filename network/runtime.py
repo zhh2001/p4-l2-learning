@@ -37,7 +37,11 @@ def configure_namespace_processes():
 def tcp_port_open(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
         connection.settimeout(0.05)
-        return connection.connect_ex(("127.0.0.1", port)) == 0
+        try:
+            connection.connect(("127.0.0.1", port))
+        except ConnectionRefusedError:
+            return False
+        return True
 
 
 def existing_interfaces():
@@ -143,7 +147,16 @@ class LearningSwitchRuntime:
         namespaces = existing_namespaces()
         if namespaces:
             raise RuntimeError(f"host namespaces already exist: {namespaces}")
-        occupied = [port for port in CONTROL_PORTS if tcp_port_open(port)]
+        occupied = []
+        for port in CONTROL_PORTS:
+            try:
+                is_open = tcp_port_open(port)
+            except OSError as error:
+                raise RuntimeError(
+                    f"cannot check control port {port}: {error}"
+                ) from error
+            if is_open:
+                occupied.append(port)
         if occupied:
             raise RuntimeError(f"control ports already in use: {occupied}")
 

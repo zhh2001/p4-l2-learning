@@ -1,4 +1,5 @@
 import signal
+import socket
 import subprocess
 import unittest
 from pathlib import Path
@@ -9,6 +10,25 @@ from network import runtime as RUNTIME
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class ControlPortTest(unittest.TestCase):
+    def test_port_is_open_only_after_listen(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            self.assertFalse(RUNTIME.tcp_port_open(port))
+            listener.listen()
+            self.assertTrue(RUNTIME.tcp_port_open(port))
+
+    def test_probe_errors_are_not_treated_as_closed_ports(self):
+        with mock.patch.object(socket, "socket") as factory:
+            connection = factory.return_value.__enter__.return_value
+            for error in (TimeoutError("timed out"), PermissionError("denied")):
+                with self.subTest(error=error):
+                    connection.connect.side_effect = error
+                    with self.assertRaises(type(error)):
+                        RUNTIME.tcp_port_open(50052)
 
 
 class RuntimeStartupTest(unittest.TestCase):
@@ -52,6 +72,15 @@ class RuntimeStartupTest(unittest.TestCase):
                 self.assertFalse(runtime.runtime_dir.exists())
         self.create.assert_not_called()
         self.network.stop.assert_not_called()
+
+    def test_control_port_check_failure_prevents_startup(self):
+        RUNTIME.tcp_port_open.side_effect = [False, PermissionError("denied")]
+        with self.assertRaisesRegex(RuntimeError, "control port 9091: denied"):
+            self.runtime.start()
+
+        self.create.assert_not_called()
+        self.assertTrue(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
 
     def test_unreadable_switch_log_preserves_startup_error_and_cleanup(self):
         error = RuntimeError("network startup failed")
