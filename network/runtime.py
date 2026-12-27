@@ -296,13 +296,15 @@ class LearningSwitchRuntime:
             self.ensure_running()
 
     def _start_network(self):
-        # Keep P4Net's automatic signal handlers off the main thread.
-        # The caller owns shutdown and stops the controller before BMv2.
-        with ThreadPoolExecutor(max_workers=1) as startup:
-            startup.submit(self.network.start).result()
+        def start_and_track_switch():
+            self.network.start()
+            self.bmv2 = self.network.switch("s1").bmv2
+            self.process_markers["BMv2"] = process_marker(self.bmv2.pid)
 
-        self.bmv2 = self.network.switch("s1").bmv2
-        self.process_markers["BMv2"] = process_marker(self.bmv2.pid)
+        # Keep P4Net's automatic signal handlers off the main thread.
+        # Record the switch even if the caller is interrupted while waiting.
+        with ThreadPoolExecutor(max_workers=1) as startup:
+            startup.submit(start_and_track_switch).result()
 
         # P4Net brings up both ends of each link. Gate the hosts while BMv2
         # still has no pipeline, before the controller installs it.
@@ -393,7 +395,8 @@ class LearningSwitchRuntime:
         ]
         if alive:
             errors.append(f"owned processes remain: {alive}")
-        if self.bmv2 is not None:
+        # P4Net can launch BMv2 and roll back before exposing the switch.
+        if self.network is not None or self.bmv2 is not None:
             port_states = {}
 
             def ports_closed():

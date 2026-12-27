@@ -2,6 +2,7 @@ import signal
 import socket
 import subprocess
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from unittest import mock
 
@@ -81,6 +82,46 @@ class RuntimeStartupTest(unittest.TestCase):
         self.create.assert_not_called()
         self.assertTrue(self.runtime.cleanup_complete)
         self.assertFalse(self.runtime.runtime_dir.exists())
+
+    def test_network_start_failure_checks_ports_before_reporting_cleanup(self):
+        self.network.is_running = False
+        error = RuntimeError("switch readiness failed")
+        self.network.start.side_effect = error
+
+        def port_open(port):
+            return self.network.start.called and port == 9091
+
+        with (
+            mock.patch.object(RUNTIME, "tcp_port_open", side_effect=port_open),
+            mock.patch.object(
+                RUNTIME, "wait_until", side_effect=lambda check, timeout: check()
+            ),
+            self.assertRaisesRegex(RuntimeError, "switch readiness failed") as raised,
+        ):
+            self.runtime.start()
+
+        self.assertIs(raised.exception.__cause__, error)
+        self.assertIn("control ports remain open: [9091]", str(raised.exception))
+        self.assertIsNone(self.runtime.bmv2)
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_interrupted_startup_wait_still_tracks_the_switch_process(self):
+        marker = (self.bmv2.pid, "start")
+        RUNTIME.process_marker.return_value = marker
+        with (
+            mock.patch.object(Future, "result", side_effect=KeyboardInterrupt),
+            mock.patch.object(RUNTIME, "process_is_alive", return_value=False) as alive,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runtime.start()
+
+        self.network.start.assert_called_once_with()
+        self.network.stop.assert_called_once_with()
+        alive.assert_called_once_with(marker)
+        self.assertTrue(self.runtime.cleanup_complete)
 
     def test_unreadable_switch_log_preserves_startup_error_and_cleanup(self):
         error = RuntimeError("network startup failed")
@@ -381,6 +422,9 @@ class RuntimeLifecycleTest(unittest.TestCase):
         self.enterContext(mock.patch.object(RUNTIME, "NETNS_DIR", netns))
         self.enterContext(
             mock.patch.object(RUNTIME, "existing_interfaces", return_value=[])
+        )
+        self.enterContext(
+            mock.patch.object(RUNTIME, "tcp_port_open", return_value=False)
         )
         self.addCleanup(runtime.stop)
         runtime.network = mock.Mock(is_running=False)
