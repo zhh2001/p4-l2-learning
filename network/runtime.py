@@ -46,7 +46,14 @@ def existing_interfaces():
 
 
 def existing_namespaces():
-    return [name for name in SWITCH_PORTS if (NETNS_DIR / name).exists()]
+    namespaces = []
+    for name in SWITCH_PORTS:
+        try:
+            (NETNS_DIR / name).stat()
+        except FileNotFoundError:
+            continue
+        namespaces.append(name)
+    return namespaces
 
 
 def process_marker(pid):
@@ -358,23 +365,42 @@ class LearningSwitchRuntime:
 
     def _check_cleanup(self):
         errors = []
+
+        def check(resource, probe, *args):
+            try:
+                return probe(*args)
+            except Exception as error:
+                errors.append(f"check {resource}: {error}")
+                return None
+
         alive = [
             name
             for name, marker in self.process_markers.items()
-            if process_is_alive(marker)
+            if check(f"{name} process", process_is_alive, marker)
         ]
         if alive:
             errors.append(f"owned processes remain: {alive}")
-        if self.bmv2 is not None and not wait_until(
-            lambda: all(not tcp_port_open(port) for port in CONTROL_PORTS),
-            2.0,
-        ):
-            errors.append("control ports remain open")
+        if self.bmv2 is not None:
+            port_states = {}
+
+            def ports_closed():
+                for port in CONTROL_PORTS:
+                    # A failed probe is already recorded for this stop attempt.
+                    if port in port_states and port_states[port] is None:
+                        continue
+                    port_states[port] = check(
+                        f"control port {port}", tcp_port_open, port
+                    )
+                return not any(port_states.values())
+
+            if not wait_until(ports_closed, 2.0):
+                occupied = [port for port, is_open in port_states.items() if is_open]
+                errors.append(f"control ports remain open: {occupied}")
         if self.network is not None:
-            interfaces = existing_interfaces()
+            interfaces = check("switch interfaces", existing_interfaces)
             if interfaces:
                 errors.append(f"switch interfaces remain: {interfaces}")
-            namespaces = existing_namespaces()
+            namespaces = check("host namespaces", existing_namespaces)
             if namespaces:
                 errors.append(f"host namespaces remain: {namespaces}")
         return errors
@@ -424,7 +450,11 @@ class LearningSwitchRuntime:
                 self._switch_exit_reported = True
                 failures.append(switch_failure)
 
-        cleanup_errors.extend(self._check_cleanup())
+        try:
+            cleanup_errors.extend(self._check_cleanup())
+        except Exception as error:
+            cleanup_errors.append(f"check remaining resources: {error}")
+
         try:
             self._remove_runtime_dir()
         except OSError as error:

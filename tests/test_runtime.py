@@ -277,8 +277,93 @@ class RuntimeStartupTest(unittest.TestCase):
         self.runtime.stop()
         self.assertTrue(self.runtime.cleanup_complete)
 
+    def test_failed_resource_checks_preserve_other_cleanup_results(self):
+        self.runtime.network = self.network
+        self.runtime.bmv2 = self.bmv2
+        self.runtime.process_markers = {"controller": (1, "a"), "BMv2": (2, "b")}
+        self.network.stop.side_effect = [RuntimeError("network busy"), None]
+        with (
+            mock.patch.object(
+                RUNTIME,
+                "process_is_alive",
+                side_effect=[PermissionError("denied"), True],
+            ),
+            mock.patch.object(
+                RUNTIME, "tcp_port_open", side_effect=[OSError("no sockets"), False]
+            ) as ports,
+            mock.patch.object(
+                RUNTIME, "existing_interfaces", side_effect=OSError("busy")
+            ),
+            mock.patch.object(RUNTIME, "existing_namespaces", return_value=["h4"]),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "runtime cleanup failed"
+            ) as raised:
+                self.runtime.stop()
+
+        message = str(raised.exception)
+        self.assertIn("stop P4Net: network busy", message)
+        self.assertIn("check controller process: denied", message)
+        self.assertIn("owned processes remain: ['BMv2']", message)
+        self.assertIn("check control port 50052: no sockets", message)
+        ports.assert_any_call(9091)
+        self.assertIn("check switch interfaces: busy", message)
+        self.assertIn("host namespaces remain: ['h4']", message)
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_cleanup_rechecks_both_control_ports_while_waiting(self):
+        self.runtime.bmv2 = self.bmv2
+        probes = {
+            50052: mock.Mock(side_effect=[False, OSError("unavailable")]),
+            9091: mock.Mock(side_effect=[True, False]),
+        }
+        with mock.patch.object(
+            RUNTIME, "tcp_port_open", side_effect=lambda port: probes[port]()
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "control port 50052: unavailable"
+            ):
+                self.runtime.stop()
+        self.assertEqual(probes[9091].call_count, 2)
+
 
 class RuntimeLifecycleTest(unittest.TestCase):
+    def test_cleanup_verification_error_does_not_skip_directory_removal(self):
+        runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime.stop)
+        with mock.patch.object(
+            runtime, "_check_cleanup", side_effect=OSError("verification aborted")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "verification aborted"):
+                runtime.stop()
+
+        self.assertFalse(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
+        runtime.stop()
+        self.assertTrue(runtime.cleanup_complete)
+
+    def test_invalid_namespace_directory_fails_cleanup_verification(self):
+        runtime = RUNTIME.LearningSwitchRuntime(ROOT)
+        netns = runtime.runtime_dir / "netns"
+        netns.touch()
+        self.enterContext(mock.patch.object(RUNTIME, "NETNS_DIR", netns))
+        self.enterContext(
+            mock.patch.object(RUNTIME, "existing_interfaces", return_value=[])
+        )
+        self.addCleanup(runtime.stop)
+        runtime.network = mock.Mock(is_running=False)
+
+        with self.assertRaisesRegex(RuntimeError, "check host namespaces"):
+            runtime.stop()
+
+        self.assertFalse(runtime.cleanup_complete)
+        self.assertFalse(runtime.runtime_dir.exists())
+        runtime.stop()
+        self.assertTrue(runtime.cleanup_complete)
+
     def test_runtime_directory_cleanup_can_be_retried(self):
         runtime = RUNTIME.LearningSwitchRuntime(ROOT)
         self.addCleanup(runtime._temporary.cleanup)
