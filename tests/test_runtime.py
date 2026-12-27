@@ -199,10 +199,60 @@ class RuntimeStartupTest(unittest.TestCase):
         self.assertEqual(message.count("controller ready"), 1)
         self.assertTrue(self.runtime.cleanup_complete)
 
+    def test_host_setup_errors_abort_startup_with_command_output(self):
+        host = self.network.hosts["h2"]
+        host.name = "h2"
+        for program in ("ip", "ethtool", "sysctl"):
+            with self.subTest(program=program):
+                runtime = RUNTIME.LearningSwitchRuntime(
+                    ROOT, controller_binary=__file__
+                )
+                self.addCleanup(runtime.stop)
+
+                def fail_command(argv, *, capture_output=False):
+                    if argv[0] == program:
+                        stderr = b"device unavailable\n" if capture_output else None
+                        raise subprocess.CalledProcessError(2, argv, stderr=stderr)
+
+                with (
+                    mock.patch.object(host, "exec", side_effect=fail_command),
+                    mock.patch.object(runtime, "_start_controller") as start,
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    runtime.start()
+
+                message = str(raised.exception)
+                self.assertIn("h2", message)
+                self.assertIn(program, message)
+                self.assertIn("status 2", message)
+                self.assertIn("device unavailable", message)
+                start.assert_not_called()
+                self.assertTrue(runtime.cleanup_complete)
+                self.assertFalse(runtime.runtime_dir.exists())
+
+    def test_link_activation_error_reports_stdout_when_stderr_is_empty(self):
+        self.runtime.network = self.network
+        host = self.network.hosts["h2"]
+        host.name = "h2"
+        error = subprocess.CalledProcessError(1, ["ip"], output=b"link setup failed\n")
+        host.exec.side_effect = error
+
+        with (
+            mock.patch.object(self.runtime, "ensure_running"),
+            self.assertRaisesRegex(RuntimeError, "link setup failed") as raised,
+        ):
+            self.runtime.enable_links()
+
+        self.assertIs(raised.exception.__cause__, error)
+        self.assertFalse(self.runtime.links_enabled)
+        self.network.hosts["h3"].exec.assert_not_called()
+
     def test_failed_verification_never_enables_hosts(self):
         def start_controller():
             for name, host in self.network.hosts.items():
-                host.exec.assert_any_call(["ip", "link", "set", f"{name}-eth0", "down"])
+                host.exec.assert_any_call(
+                    ["ip", "link", "set", f"{name}-eth0", "down"], capture_output=True
+                )
 
         result = subprocess.CompletedProcess([], 1, stderr="unexpected learned MAC")
         with (

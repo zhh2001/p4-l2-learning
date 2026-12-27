@@ -86,6 +86,17 @@ def wait_until(predicate, timeout, interval=0.05):
         time.sleep(min(interval, remaining))
 
 
+def _run_host_command(host, argv):
+    try:
+        host.exec(argv, capture_output=True)
+    except subprocess.CalledProcessError as error:
+        message = f"{host.name}: {' '.join(argv)} exited with status {error.returncode}"
+        output = (error.stderr or b"").strip() or (error.stdout or b"").strip()
+        if output:
+            message += "\n" + output.decode(errors="replace")
+        raise RuntimeError(message) from error
+
+
 class LearningSwitchRuntime:
     def __init__(
         self,
@@ -162,17 +173,18 @@ class LearningSwitchRuntime:
 
     def _set_links(self, status):
         for host in self.network.hosts.values():
-            host.exec(["ip", "link", "set", host_interface(host), status])
+            _run_host_command(host, ["ip", "link", "set", host_interface(host), status])
         self.links_enabled = status == "up"
 
     def _configure_hosts(self):
         for host in self.network.hosts.values():
             interface = host_interface(host)
-            host.exec(
+            _run_host_command(
+                host,
                 ["ethtool", "-K", interface, "rx", "off", "tx", "off", "sg", "off"],
-                capture_output=True,
             )
-            host.exec(
+            _run_host_command(
+                host,
                 [
                     "sysctl",
                     "-q",
@@ -180,7 +192,7 @@ class LearningSwitchRuntime:
                     "net.ipv6.conf.all.disable_ipv6=1",
                     "net.ipv6.conf.default.disable_ipv6=1",
                     "net.ipv6.conf.lo.disable_ipv6=1",
-                ]
+                ],
             )
 
     def _controller_command(self, *extra):
