@@ -343,13 +343,17 @@ class LearningSwitchRuntime:
             try:
                 self._rollback_startup()
             except Exception as stop_error:
-                raise RuntimeError(
-                    f"runtime startup failed: {error}; {stop_error}"
-                ) from error
-            if not isinstance(error, Exception):
-                raise
-            detail = f"\n{self.last_log_tail}" if self.last_log_tail else ""
-            raise RuntimeError(f"runtime startup failed: {error}{detail}") from error
+                stop_detail = f"; {stop_error}"
+            else:
+                if not isinstance(error, Exception):
+                    raise
+                stop_detail = ""
+
+            message = f"runtime startup failed: {error}{stop_detail}"
+            # An unexpected exit detected by stop() can already include the log.
+            if self.last_log_tail and f"\n{self.last_log_tail}" not in message:
+                message += f"\n{self.last_log_tail}"
+            raise RuntimeError(message) from error
 
     def _stop_controller(self):
         if self.controller is None:

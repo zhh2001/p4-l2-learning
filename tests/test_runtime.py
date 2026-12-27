@@ -87,6 +87,7 @@ class RuntimeStartupTest(unittest.TestCase):
         self.network.is_running = False
         error = RuntimeError("switch readiness failed")
         self.network.start.side_effect = error
+        (self.runtime.runtime_dir / "s1.log").write_text("Thrift bind failed\n")
 
         def port_open(port):
             return self.network.start.called and port == 9091
@@ -102,6 +103,7 @@ class RuntimeStartupTest(unittest.TestCase):
 
         self.assertIs(raised.exception.__cause__, error)
         self.assertIn("control ports remain open: [9091]", str(raised.exception))
+        self.assertEqual(str(raised.exception).count("Thrift bind failed"), 1)
         self.assertIsNone(self.runtime.bmv2)
         self.assertFalse(self.runtime.cleanup_complete)
         self.assertFalse(self.runtime.runtime_dir.exists())
@@ -152,6 +154,48 @@ class RuntimeStartupTest(unittest.TestCase):
         self.assertFalse(self.runtime.controller_was_ready)
         self.runtime.controller.terminate.assert_called_once_with()
         self.network.stop.assert_called_once_with()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_failed_rollback_preserves_controller_startup_log(self):
+        (self.runtime.runtime_dir / "controller.log").write_text("missing pipeline\n")
+        self.runtime.controller = mock.Mock(returncode=1)
+        self.runtime.controller.poll.return_value = 1
+        self.network.stop.side_effect = [RuntimeError("busy namespace"), None]
+
+        with (
+            mock.patch.object(self.runtime, "_start_controller"),
+            self.assertRaisesRegex(
+                RuntimeError, "controller exited with status 1"
+            ) as raised,
+        ):
+            self.runtime.start()
+
+        message = str(raised.exception)
+        self.assertIn("runtime cleanup failed: stop P4Net: busy namespace", message)
+        self.assertEqual(message.count("missing pipeline"), 1)
+        self.assertFalse(self.runtime.runtime_dir.exists())
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_exit_detected_during_rollback_includes_controller_log_once(self):
+        (self.runtime.runtime_dir / "controller.log").write_text("controller ready\n")
+        self.runtime.controller = mock.Mock(returncode=17)
+        self.runtime.controller.poll.side_effect = (
+            lambda: 17 if self.runtime.controller_was_ready else None
+        )
+        with (
+            mock.patch.object(self.runtime, "_start_controller"),
+            mock.patch.object(
+                self.runtime, "query", side_effect=RuntimeError("query failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, "query failed") as raised,
+        ):
+            self.runtime.start()
+
+        message = str(raised.exception)
+        self.assertIn("controller exited unexpectedly with status 17", message)
+        self.assertEqual(message.count("controller ready"), 1)
         self.assertTrue(self.runtime.cleanup_complete)
 
     def test_failed_verification_never_enables_hosts(self):
