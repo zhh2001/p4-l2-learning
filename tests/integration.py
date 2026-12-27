@@ -449,6 +449,34 @@ class RuntimeIntegrationTest(unittest.TestCase):
         runtime.stop()
         self.assert_clean_shutdown(runtime)
 
+    def test_failed_link_activation_disables_hosts_and_allows_retry(self):
+        runtime = LearningSwitchRuntime(ROOT)
+        self.addCleanup(runtime.stop)
+        runtime.start(enable_links=False)
+        host = runtime.hosts["h3"]
+        interface = host_interface(host)
+        host.exec(["ip", "link", "set", "dev", interface, "name", "renamed0"])
+        try:
+            with self.assertRaisesRegex(RuntimeError, "h3: ip link set .* up"):
+                runtime.enable_links()
+        finally:
+            host.exec(["ip", "link", "set", "dev", "renamed0", "name", interface])
+
+        for enabled in (False, True):
+            if enabled:
+                runtime.enable_links()
+            self.assertEqual(runtime.links_enabled, enabled)
+            for name, host in runtime.hosts.items():
+                link = host.exec(
+                    ["ip", "-j", "link", "show", "dev", host_interface(host)],
+                    capture_output=True,
+                )
+                (info,) = json.loads(link.stdout)
+                self.assertEqual("UP" in info["flags"], enabled, name)
+
+        runtime.stop()
+        self.assert_clean_shutdown(runtime)
+
     def test_external_controller_and_host_links(self):
         signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         handlers = [signal.getsignal(sig) for sig in signals]

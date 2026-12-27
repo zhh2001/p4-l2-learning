@@ -97,6 +97,10 @@ def _run_host_command(host, argv):
         raise RuntimeError(message) from error
 
 
+def _set_host_link(host, status):
+    _run_host_command(host, ["ip", "link", "set", host_interface(host), status])
+
+
 class LearningSwitchRuntime:
     def __init__(
         self,
@@ -170,11 +174,6 @@ class LearningSwitchRuntime:
                 occupied.append(port)
         if occupied:
             raise RuntimeError(f"control ports already in use: {occupied}")
-
-    def _set_links(self, status):
-        for host in self.network.hosts.values():
-            _run_host_command(host, ["ip", "link", "set", host_interface(host), status])
-        self.links_enabled = status == "up"
 
     def _configure_hosts(self):
         for host in self.network.hosts.values():
@@ -303,9 +302,24 @@ class LearningSwitchRuntime:
 
     def enable_links(self):
         self.ensure_running()
-        if not self.links_enabled:
-            self._set_links("up")
+        if self.links_enabled:
+            return
+
+        attempted = []
+        try:
+            for host in self.network.hosts.values():
+                # An interrupted command may already have brought the link up.
+                attempted.append(host)
+                _set_host_link(host, "up")
             self.ensure_running()
+        except BaseException as error:
+            for host in reversed(attempted):
+                try:
+                    _set_host_link(host, "down")
+                except Exception as rollback_error:
+                    error.add_note(f"During link rollback: {rollback_error}")
+            raise
+        self.links_enabled = True
 
     def _start_network(self):
         def start_and_track_switch():
@@ -320,7 +334,8 @@ class LearningSwitchRuntime:
 
         # P4Net brings up both ends of each link. Gate the hosts while BMv2
         # still has no pipeline, before the controller installs it.
-        self._set_links("down")
+        for host in self.network.hosts.values():
+            _set_host_link(host, "down")
         self._configure_hosts()
 
     def _rollback_startup(self):

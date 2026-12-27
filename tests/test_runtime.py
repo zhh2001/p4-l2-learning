@@ -245,7 +245,50 @@ class RuntimeStartupTest(unittest.TestCase):
 
         self.assertIs(raised.exception.__cause__, error)
         self.assertFalse(self.runtime.links_enabled)
+        self.assertEqual(
+            [call.args[0][-1] for call in self.network.hosts["h1"].exec.call_args_list],
+            ["up", "down"],
+        )
         self.network.hosts["h3"].exec.assert_not_called()
+
+    def test_link_activation_interrupt_rolls_back_every_attempted_host(self):
+        self.runtime.network = self.network
+        hosts = self.network.hosts
+        hosts["h2"].exec.side_effect = [None, RuntimeError("cannot disable h2")]
+        hosts["h3"].exec.side_effect = [KeyboardInterrupt, None]
+
+        with (
+            mock.patch.object(self.runtime, "ensure_running"),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
+            self.runtime.enable_links()
+
+        for name in ("h1", "h2", "h3"):
+            self.assertEqual(
+                [call.args[0][-1] for call in hosts[name].exec.call_args_list],
+                ["up", "down"],
+            )
+        hosts["h4"].exec.assert_not_called()
+        self.assertIn("cannot disable h2", "".join(raised.exception.__notes__))
+        self.assertFalse(self.runtime.links_enabled)
+
+    def test_failed_health_check_after_activation_disables_links(self):
+        self.runtime.network = self.network
+        error = RuntimeError("controller exited")
+        with (
+            mock.patch.object(
+                self.runtime, "ensure_running", side_effect=[None, error]
+            ),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            self.runtime.enable_links()
+
+        self.assertIs(raised.exception, error)
+        self.assertFalse(self.runtime.links_enabled)
+        for host in self.network.hosts.values():
+            self.assertEqual(
+                [call.args[0][-1] for call in host.exec.call_args_list], ["up", "down"]
+            )
 
     def test_failed_verification_never_enables_hosts(self):
         def start_controller():
