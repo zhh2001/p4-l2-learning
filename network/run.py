@@ -27,6 +27,7 @@ def main():
             return
         raise SystemExit(0)
 
+    failure = None
     previous = {sig: signal.signal(sig, terminate) for sig in EXIT_SIGNALS}
     try:
         runtime.start(enable_links=False)
@@ -40,11 +41,18 @@ def main():
         ).run()
     except KeyboardInterrupt:
         pass
+    except Exception as error:
+        failure = error
+        raise
     finally:
         for signum in previous:
             signal.signal(signum, signal.SIG_IGN)
         try:
             runtime.stop()
+        except Exception as stop_error:
+            if failure is None:
+                raise
+            failure.add_note(f"During final shutdown: {stop_error}")
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)

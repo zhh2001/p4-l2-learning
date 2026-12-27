@@ -1,6 +1,7 @@
 import signal
 import socket
 import subprocess
+import traceback
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -381,6 +382,50 @@ class RuntimeStartupTest(unittest.TestCase):
         enable.assert_not_called()
         shell.assert_not_called()
         self.network.stop.assert_called_once_with()
+
+    def test_cli_preserves_startup_error_when_cleanup_retry_fails(self):
+        error = RuntimeError("switch readiness failed")
+        self.network.start.side_effect = error
+        self.network.is_running = False
+        self.network.stop.side_effect = [
+            RuntimeError("namespace busy"),
+            RuntimeError("retry denied"),
+            None,
+        ]
+        (self.runtime.runtime_dir / "s1.log").write_text("listener failed\n")
+        handlers = [signal.getsignal(sig) for sig in run.EXIT_SIGNALS]
+
+        with (
+            mock.patch.object(run, "LearningSwitchRuntime", return_value=self.runtime),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            run.main()
+
+        failure = raised.exception
+        self.assertIs(failure.__cause__, error)
+        self.assertIn("switch readiness failed", str(failure))
+        self.assertIn("namespace busy", str(failure))
+        self.assertIn("listener failed", str(failure))
+        output = "".join(traceback.format_exception_only(failure))
+        self.assertIn("retry denied", output)
+        self.assertEqual(output.count("listener failed"), 1)
+        self.assertEqual([signal.getsignal(sig) for sig in run.EXIT_SIGNALS], handlers)
+        self.assertEqual(self.network.stop.call_count, 2)
+        self.assertFalse(self.runtime.cleanup_complete)
+        self.runtime.stop()
+        self.assertTrue(self.runtime.cleanup_complete)
+
+    def test_cli_propagates_shutdown_error_after_normal_shell_exit(self):
+        error = RuntimeError("shutdown failed")
+        with (
+            mock.patch.object(run, "LearningSwitchRuntime") as factory,
+            mock.patch.object(run, "P4NetShell"),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            factory.return_value.stop.side_effect = error
+            run.main()
+
+        self.assertIs(raised.exception, error)
 
     def test_network_cleanup_can_be_retried(self):
         self.runtime.network = self.network
