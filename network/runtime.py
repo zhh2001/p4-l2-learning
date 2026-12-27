@@ -134,6 +134,8 @@ class LearningSwitchRuntime:
         self._switch_exit_reported = False
         self.process_markers = {}
         self.links_enabled = False
+        # A failed down command leaves the host's link state unconfirmed.
+        self.pending_link_rollbacks = ()
         self._shutdown_started = False
         self.cleanup_complete = False
         self.last_log_tail = ""
@@ -300,24 +302,40 @@ class LearningSwitchRuntime:
             self._controller_exit_reported = True
             raise RuntimeError(self._controller_exit_message())
 
+    def _rollback_links(self):
+        failures = {}
+        for name in self.pending_link_rollbacks:
+            try:
+                _set_host_link(self.network.hosts[name], "down")
+            except Exception as error:
+                failures[name] = error
+        self.pending_link_rollbacks = tuple(failures)
+        return list(failures.values())
+
     def enable_links(self):
+        if self._shutdown_started:
+            raise RuntimeError("runtime is closed")
+        if self.pending_link_rollbacks:
+            failures = self._rollback_links()
+            if failures:
+                detail = "; ".join(str(error) for error in failures)
+                raise RuntimeError(f"link rollback failed: {detail}") from failures[0]
+
         self.ensure_running()
         if self.links_enabled:
             return
 
         attempted = []
         try:
-            for host in self.network.hosts.values():
+            for name, host in self.network.hosts.items():
                 # An interrupted command may already have brought the link up.
-                attempted.append(host)
+                attempted.append(name)
                 _set_host_link(host, "up")
             self.ensure_running()
         except BaseException as error:
-            for host in reversed(attempted):
-                try:
-                    _set_host_link(host, "down")
-                except Exception as rollback_error:
-                    error.add_note(f"During link rollback: {rollback_error}")
+            self.pending_link_rollbacks = tuple(reversed(attempted))
+            for rollback_error in self._rollback_links():
+                error.add_note(f"During link rollback: {rollback_error}")
             raise
         self.links_enabled = True
 
@@ -486,6 +504,7 @@ class LearningSwitchRuntime:
             try:
                 self.network.stop()
                 self.links_enabled = False
+                self.pending_link_rollbacks = ()
             except Exception as error:
                 cleanup_errors.append(f"stop P4Net: {error}")
             # A dying switch may become waitable only during network.stop().

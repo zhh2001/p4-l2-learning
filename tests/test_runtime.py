@@ -271,6 +271,61 @@ class RuntimeStartupTest(unittest.TestCase):
         hosts["h4"].exec.assert_not_called()
         self.assertIn("cannot disable h2", "".join(raised.exception.__notes__))
         self.assertFalse(self.runtime.links_enabled)
+        self.assertEqual(self.runtime.pending_link_rollbacks, ("h2",))
+
+    def test_link_retry_finishes_pending_rollbacks_before_enabling_hosts(self):
+        self.runtime.network = self.network
+        hosts = self.network.hosts
+        activation = RuntimeError("cannot enable h3")
+        retry = RuntimeError("h2 still busy")
+        hosts["h2"].exec.side_effect = [
+            None, RuntimeError("h2 busy"), retry, None, None
+        ]
+        hosts["h3"].exec.side_effect = [activation, RuntimeError("h3 busy"), None, None]
+
+        with mock.patch.object(self.runtime, "ensure_running"):
+            with self.assertRaises(RuntimeError) as raised:
+                self.runtime.enable_links()
+            self.assertIs(raised.exception, activation)
+            self.assertEqual(self.runtime.pending_link_rollbacks, ("h3", "h2"))
+
+            with self.assertRaisesRegex(RuntimeError, "h2 still busy") as raised:
+                self.runtime.enable_links()
+            self.assertIs(raised.exception.__cause__, retry)
+            self.assertEqual(self.runtime.pending_link_rollbacks, ("h2",))
+            self.assertFalse(self.runtime.links_enabled)
+            self.assertEqual(hosts["h1"].exec.call_count, 2)
+            hosts["h4"].exec.assert_not_called()
+
+            self.runtime.enable_links()
+
+        self.assertTrue(self.runtime.links_enabled)
+        self.assertFalse(self.runtime.pending_link_rollbacks)
+        self.assertEqual(
+            [call.args[0][-1] for call in hosts["h2"].exec.call_args_list],
+            ["up", "down", "down", "down", "up"],
+        )
+        self.assertEqual(
+            [call.args[0][-1] for call in hosts["h3"].exec.call_args_list],
+            ["up", "down", "down", "up"],
+        )
+
+    def test_link_rollback_state_survives_failed_network_stop(self):
+        self.runtime.network = self.network
+        self.network.hosts["h1"].exec.side_effect = RuntimeError("h1 unavailable")
+        self.network.stop.side_effect = [RuntimeError("network busy"), None]
+        with mock.patch.object(self.runtime, "ensure_running"):
+            with self.assertRaisesRegex(RuntimeError, "h1 unavailable"):
+                self.runtime.enable_links()
+            with self.assertRaisesRegex(RuntimeError, "network busy"):
+                self.runtime.stop()
+            self.assertEqual(self.runtime.pending_link_rollbacks, ("h1",))
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                self.runtime.enable_links()
+
+        self.runtime.stop()
+        self.assertFalse(self.runtime.pending_link_rollbacks)
+        self.assertTrue(self.runtime.cleanup_complete)
 
     def test_failed_health_check_after_activation_disables_links(self):
         self.runtime.network = self.network

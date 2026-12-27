@@ -459,12 +459,17 @@ class RuntimeIntegrationTest(unittest.TestCase):
         try:
             with self.assertRaisesRegex(RuntimeError, "h3: ip link set .* up"):
                 runtime.enable_links()
+            self.assertEqual(runtime.pending_link_rollbacks, ("h3",))
+            with self.assertRaisesRegex(RuntimeError, "link rollback failed: h3"):
+                runtime.enable_links()
+            self.assertEqual(runtime.pending_link_rollbacks, ("h3",))
         finally:
             host.exec(["ip", "link", "set", "dev", "renamed0", "name", interface])
 
         for enabled in (False, True):
             if enabled:
                 runtime.enable_links()
+                self.assertFalse(runtime.pending_link_rollbacks)
             self.assertEqual(runtime.links_enabled, enabled)
             for name, host in runtime.hosts.items():
                 link = host.exec(
